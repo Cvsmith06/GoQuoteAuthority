@@ -286,23 +286,6 @@ index 0000000..ea93a9a
 +  form.addEventListener('change', () => signal('form_start'));
 +  return signal;
 +}
-diff --git a/src/funnel.html b/src/funnel.html
-index 51a7a85..0a15a8d 100644
---- a/src/funnel.html
-+++ b/src/funnel.html
-@@ -73,10 +73,11 @@
-   caret-color: var(--navy);
-   box-shadow: inset 0 0 0 1000px var(--entry-fill);
- }
-+.form-analytics{margin:16px 0;padding:12px 14px;background:#f3f7fa;border:1px solid #d7e2e9;border-radius:10px}.form-analytics label{display:flex;align-items:center;gap:9px;font-size:14px;font-weight:600;cursor:pointer}.form-analytics input[type="checkbox"]{width:18px;height:18px;flex:none;margin:0;accent-color:#203b5e}.form-analytics p{font-size:12px;line-height:1.5;margin:7px 0 0;color:#526775}.form-analytics a{color:#203b5e}
- </style><script src="/funnel.js" type="module"></script></head><body>
- <header class="hero"><div class="wrap"><nav class="nav" aria-label="Main"><a aria-label="QuoteAuthority home" class="brand" href="#top"><svg aria-hidden="true" class="logo" viewBox="0 0 64 72" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="qaShieldMint" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9affea"/><stop offset="1" stop-color="#20d9b7"/></linearGradient></defs><path d="M32 4 L57 15 V34 C57 50 47 61 32 68 C17 61 7 50 7 34 V15 Z" fill="none" stroke="url(#qaShieldMint)" stroke-width="6" stroke-linejoin="round"/><path d="M19 35 L29 45 L56 17" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="square" stroke-linejoin="miter"/></svg><span>Quote<b>Authority</b><small>INSURANCE QUOTE REQUESTS</small></span></a><a class="portal-link" href="/agent">Agent Portal</a></nav><div class="hero-grid" id="top"><div><div class="eyebrow">Currently serving Louisiana only</div><h1>Insurance Quotes<br/>Made <span>Simple.</span></h1><p>Tell us what coverage you need. A licensed insurance professional will contact you to review your request.</p><ul class="checks"><li>Quick, easy request</li><li>Connect with a licensed insurance professional</li><li>No obligation to purchase</li></ul><a class="cta" href="#request">Request My Quote →</a></div></div></div></header>
- 
--<main id="main"><section class="section formzone" id="request"><div class="wrap"><div class="formbox"><h2>Request Your Insurance Quote</h2><p class="intro">Currently accepting Louisiana insurance quote requests only. About one minute. No obligation to purchase.</p><p id="reviewNotice" class="notice" hidden>Private preview: use your own contact details. You’ll receive a test confirmation email; this won’t start a real quote request.</p><ol id="stepLabel" aria-label="Quote request progress">
-+<main id="main"><section class="section formzone" id="request"><div class="wrap"><div class="formbox"><h2>Request Your Insurance Quote</h2><p class="intro">Currently accepting Louisiana insurance quote requests only. About one minute. No obligation to purchase.</p><p id="reviewNotice" class="notice" hidden>Private preview: use your own contact details. You’ll receive a test confirmation email; this won’t start a real quote request.</p><div class="form-analytics"><label><input type="checkbox" id="funnelPreference"/><span>Allow optional form analytics</span></label><p>Help us improve this form by measuring page visits and completed steps. Contact details and answers are excluded. You can change this choice here or on our <a href="/privacy">Privacy page</a>.</p></div><ol id="stepLabel" aria-label="Quote request progress">
-   <li aria-current="step"><span aria-hidden="true">1</span> Coverage</li>
-   <li><span aria-hidden="true">2</span> Insurance</li>
-   <li><span aria-hidden="true">3</span> Contact</li>
 diff --git a/src/funnel.js b/src/funnel.js
 index a6d88a2..e7d1b18 100644
 --- a/src/funnel.js
