@@ -1,17 +1,26 @@
 diff --git a/scripts/build.mjs b/scripts/build.mjs
-index bb555a2..420c2ee 100644
+index bb555a2..718a3d8 100644
 --- a/scripts/build.mjs
 +++ b/scripts/build.mjs
-@@ -3,6 +3,8 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+@@ -3,6 +3,9 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
  const root = new URL('../', import.meta.url);
  const assets = {};
  for (const [route, file, type] of [
++  ['/louisiana-zips.js','louisiana-zips.js','text/javascript'],
 +  ['/collector.mjs','collector.mjs','text/javascript'],
 +  ['/attribution.mjs','attribution.mjs','text/javascript'],
    ['/', 'funnel.html', 'text/html'],
    ['/agent', 'portal.html', 'text/html'],
    ['/agent-signin', 'agent-signin.html', 'text/html'],
-@@ -30,5 +32,9 @@ const source = await readFile(new URL('src/worker.js', root), 'utf8');
+@@ -23,12 +26,16 @@ await mkdir(new URL('dist/server/', root), { recursive: true });
+ await mkdir(new URL('dist/.openai/', root), { recursive: true });
+ await copyFile(new URL('.openai/hosting.json', root), new URL('dist/.openai/hosting.json', root));
+ const portalAuthSource = await readFile(new URL('src/portal-auth.js', root), 'utf8');
+-const zipSource = await readFile(new URL('src/louisiana-zips.js', root), 'utf8');
++const zipSource = (await readFile(new URL('src/louisiana-zips.js', root), 'utf8')).replaceAll('export function ', 'function ');
+ const smsSource = (await readFile(new URL('supabase/functions/private-site-notifications/owner-sms.js', root), 'utf8')).replace('export function ownerSms', 'function ownerSms');
+ const platformSourceCode = (await readFile(new URL('src/platform.js', root), 'utf8')).replaceAll('export function ', 'function ');
+ const source = await readFile(new URL('src/worker.js', root), 'utf8');
  const publicFormSource = await readFile(new URL('src/public-form.js', root), 'utf8');
  const emailSource = await readFile(new URL('src/email.js', root), 'utf8');
  const emailLogoBase64 = (await readFile(new URL('src/assets/quoteauthority-shield.png', root))).toString('base64');
@@ -160,6 +169,41 @@ index 0000000..fa3c098
 +    assert.equal(saved.args.p,'Meta');assert.equal(saved.args.c,'Bundle');
 +  }finally{global.fetch=original;env.DB.close();}
 +});
+diff --git a/scripts/site.test.mjs b/scripts/site.test.mjs
+index 92e1040..4ee9d7f 100644
+--- a/scripts/site.test.mjs
++++ b/scripts/site.test.mjs
+@@ -467,3 +467,13 @@ test('owner direct SMS includes complete lead details; ZIP enrichment updates ol
+   assert.equal((await request('/api/agent/leads/'+first.id,{identity:'outsider@example.test'})).status,403);
+   env.DB.close();
+ });
++
++test('unassigned Louisiana ZIPs cannot create leads or notification jobs', async () => {
++  const {env,request}=fixture();
++  for(const zip_code of ['70000','70899','00000','90210','7081','7081x']) {
++    const response=await request('/api/leads',{method:'POST',body:{...leadInput,zip_code,idempotency_key:crypto.randomUUID()}});
++    assert.equal(response.status,422,zip_code);
++  }
++  assert.equal((await env.DB.prepare('SELECT count(*) AS n FROM leads').first()).n,0);
++  env.DB.close();
++});
+diff --git a/scripts/zip-validation.test.mjs b/scripts/zip-validation.test.mjs
+new file mode 100644
+index 0000000..2bf01c8
+--- /dev/null
++++ b/scripts/zip-validation.test.mjs
+@@ -0,0 +1,11 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {validateLouisianaZip} from '../src/louisiana-zips.js';
++test('known Louisiana ZIPs resolve to a city; malformed, unassigned and outside-state codes fail',()=>{
++ for(const [zip,city] of [['70714','Baker'],['70818','Baton Rouge'],['70001','Metairie']]){
++  const result=validateLouisianaZip(zip); assert.equal(result.valid,true);assert.equal(result.city,city);assert.equal(result.state,'LA');
++ }
++ for(const zip of ['','7081','70000','70899','90210','70818x','__proto__'])assert.equal(validateLouisianaZip(zip).valid,false,zip);
++ assert.match(validateLouisianaZip('70000').message,/not found/);
++ assert.match(validateLouisianaZip('90210').message,/Louisiana only/);
++});
 diff --git a/src/analytics.js b/src/analytics.js
 index 771c56f..3dc81e8 100644
 --- a/src/analytics.js
@@ -300,11 +344,26 @@ index 0000000..f34ca27
 +  form.addEventListener('change', () => signal('form_start'));
 +  return signal;
 +}
+diff --git a/src/funnel.html b/src/funnel.html
+index 51a7a85..1328084 100644
+--- a/src/funnel.html
++++ b/src/funnel.html
+@@ -80,7 +80,7 @@
+   <li aria-current="step"><span aria-hidden="true">1</span> Coverage</li>
+   <li><span aria-hidden="true">2</span> Insurance</li>
+   <li><span aria-hidden="true">3</span> Contact</li>
+-</ol><div aria-hidden="true" class="progress"><div id="bar"></div></div><form id="leadForm" novalidate=""><div class="stepform active" data-step="0"><h3 tabindex="-1">1. What coverage do you need?</h3><div class="field"><label>Select all that apply.</label><div class="choices" id="types"><label class="choice bundle"><input name="insurance_types" type="checkbox" value="Home + Auto Bundle"/><svg viewBox="0 0 42 30" aria-hidden="true"><g transform="translate(0,0)"><path d="M3 11 12 3l9 8 M5 10v11h14V10 M10 21v-7h4v7"/></g><g transform="translate(16,9)"><path fill="white" d="M3 13l2-6a2 2 0 0 1 2-1h10a2 2 0 0 1 2 1l2 6 M3 13h18v6H3z M5 19v2m14-2v2 M6 16h2m8 0h2"/></g></svg><span>Home + Auto Bundle<small>Get home and auto quotes in one request.</small></span></label><label class="choice"><input name="insurance_types" type="checkbox" value="Home"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 12 3l9 8 M5 10v11h14V10 M10 21v-7h4v7"/></svg><span>Home</span></label><label class="choice"><input name="insurance_types" type="checkbox" value="Auto"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13l2-6a2 2 0 0 1 2-1h10a2 2 0 0 1 2 1l2 6 M3 13h18v6H3z M5 19v2m14-2v2 M6 16h2m8 0h2"/></svg><span>Auto</span></label><label class="choice"><input name="insurance_types" type="checkbox" value="Renters"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V3h14v18 M3 21h18 M8 7h1m4 0h2m-7 4h1m4 0h2m-5 10v-6h4v6"/></svg><span>Renters</span></label><label class="choice"><input name="insurance_types" type="checkbox" value="Other"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2c3 2 6 3 9 3v6c0 5-3 8-9 11-6-3-9-6-9-11V5c3 0 6-1 9-3z M8 12h8m-4-4v8"/></svg><span>Other</span></label></div></div><div class="field hidden" id="otherOptions"><label>Other coverage types (select all that apply)</label><div class="choices"><label class="choice"><input name="other_types" type="checkbox" value="Flood"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10l9-7 9 7 M6 9v5m12-5v5 M2 17q3-3 6 0 3 2 6 0t8 0 M2 21q3-3 6 0 3 2 6 0t8 0"/></svg><span>Flood</span></label><label class="choice"><input name="other_types" type="checkbox" value="Boat"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h20l-4 6H6z M6 12l2-6h8l2 6 M10 6V3h4v3 M2 21q3-2 6 0t6 0 8 0"/></svg><span>Boat</span></label><label class="choice"><input name="other_types" type="checkbox" value="Motorcycle"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M22 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M5 17l5-7h5l-4 7H5m14 0L15 5h-3 M7 9h3"/></svg><span>Motorcycle</span></label><label class="choice"><input name="other_types" type="checkbox" value="ATV"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M22 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M2 12l2-3h5l2 2h4l2-3h4l1 4 M8 17h8 M15 10l-2-5h-3"/></svg><span>ATV</span></label><label class="choice"><input name="other_types" type="checkbox" value="Life"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21l-8-8C-3 5 7-1 12 7 17-1 27 5 20 13z"/></svg><span>Life</span></label><label class="choice"><input name="other_types" type="checkbox" value="Other"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 .01 0 M7 12h.1m4.9 0h.1m4.9 0h.1"/></svg><span>Other</span></label></div></div><div class="field"><label for="zip">Louisiana ZIP code</label><input autocomplete="postal-code" id="zip" inputmode="numeric" maxlength="5" name="zip" pattern="[0-9]{5}" placeholder="e.g. 70818" aria-describedby="zipHelp zipNotice" required=""/><p class="fine" id="zipHelp">Enter the ZIP code where you need coverage. Currently serving Louisiana only.</p><p class="notice" id="zipNotice" role="status" aria-live="polite" hidden>We currently accept insurance quote requests for Louisiana only. We cannot process requests for ZIP codes outside Louisiana at this time.</p></div><div class="actions"><span></span><button class="cta" data-next="" type="button">Continue →</button></div></div>
++</ol><div aria-hidden="true" class="progress"><div id="bar"></div></div><form id="leadForm" novalidate=""><div class="stepform active" data-step="0"><h3 tabindex="-1">1. What coverage do you need?</h3><div class="field"><label>Select all that apply.</label><div class="choices" id="types"><label class="choice bundle"><input name="insurance_types" type="checkbox" value="Home + Auto Bundle"/><svg viewBox="0 0 42 30" aria-hidden="true"><g transform="translate(0,0)"><path d="M3 11 12 3l9 8 M5 10v11h14V10 M10 21v-7h4v7"/></g><g transform="translate(16,9)"><path fill="white" d="M3 13l2-6a2 2 0 0 1 2-1h10a2 2 0 0 1 2 1l2 6 M3 13h18v6H3z M5 19v2m14-2v2 M6 16h2m8 0h2"/></g></svg><span>Home + Auto Bundle<small>Get home and auto quotes in one request.</small></span></label><label class="choice"><input name="insurance_types" type="checkbox" value="Home"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 12 3l9 8 M5 10v11h14V10 M10 21v-7h4v7"/></svg><span>Home</span></label><label class="choice"><input name="insurance_types" type="checkbox" value="Auto"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13l2-6a2 2 0 0 1 2-1h10a2 2 0 0 1 2 1l2 6 M3 13h18v6H3z M5 19v2m14-2v2 M6 16h2m8 0h2"/></svg><span>Auto</span></label><label class="choice"><input name="insurance_types" type="checkbox" value="Renters"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V3h14v18 M3 21h18 M8 7h1m4 0h2m-7 4h1m4 0h2m-5 10v-6h4v6"/></svg><span>Renters</span></label><label class="choice"><input name="insurance_types" type="checkbox" value="Other"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2c3 2 6 3 9 3v6c0 5-3 8-9 11-6-3-9-6-9-11V5c3 0 6-1 9-3z M8 12h8m-4-4v8"/></svg><span>Other</span></label></div></div><div class="field hidden" id="otherOptions"><label>Other coverage types (select all that apply)</label><div class="choices"><label class="choice"><input name="other_types" type="checkbox" value="Flood"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10l9-7 9 7 M6 9v5m12-5v5 M2 17q3-3 6 0 3 2 6 0t8 0 M2 21q3-3 6 0 3 2 6 0t8 0"/></svg><span>Flood</span></label><label class="choice"><input name="other_types" type="checkbox" value="Boat"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h20l-4 6H6z M6 12l2-6h8l2 6 M10 6V3h4v3 M2 21q3-2 6 0t6 0 8 0"/></svg><span>Boat</span></label><label class="choice"><input name="other_types" type="checkbox" value="Motorcycle"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M22 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M5 17l5-7h5l-4 7H5m14 0L15 5h-3 M7 9h3"/></svg><span>Motorcycle</span></label><label class="choice"><input name="other_types" type="checkbox" value="ATV"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M22 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M2 12l2-3h5l2 2h4l2-3h4l1 4 M8 17h8 M15 10l-2-5h-3"/></svg><span>ATV</span></label><label class="choice"><input name="other_types" type="checkbox" value="Life"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21l-8-8C-3 5 7-1 12 7 17-1 27 5 20 13z"/></svg><span>Life</span></label><label class="choice"><input name="other_types" type="checkbox" value="Other"/><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 .01 0 M7 12h.1m4.9 0h.1m4.9 0h.1"/></svg><span>Other</span></label></div></div><div class="field"><label for="zip">Louisiana ZIP code</label><input autocomplete="postal-code" id="zip" inputmode="numeric" maxlength="5" name="zip" pattern="[0-9]{5}" placeholder="e.g. 70818" aria-describedby="zipHelp zipLocation zipNotice" required=""/><p class="fine" id="zipHelp">Enter the ZIP code where you need coverage. Currently serving Louisiana only.</p><p class="fine" id="zipLocation" role="status" aria-live="polite" hidden></p><p class="notice" id="zipNotice" role="status" aria-live="polite" hidden>We currently accept insurance quote requests for Louisiana only. We cannot process requests for ZIP codes outside Louisiana at this time.</p></div><div class="actions"><span></span><button class="cta" data-next="" type="button">Continue →</button></div></div>
+ <div class="stepform" data-step="1"><h3 tabindex="-1">2. A few details to help the agent</h3><div class="field"><label for="insured">Are you currently insured?</label><select id="insured" name="currently_insured" required=""><option value="">Select an option</option><option value="Yes">Yes</option><option value="No">No</option></select></div><div class="actions"><button class="back" data-back="" type="button">← Back</button><button class="cta" data-next="" type="button">Continue →</button></div></div>
+ <div class="stepform" data-step="2"><h3 tabindex="-1">3. Where should the agent reach you?</h3><div class="two"><div class="field"><label for="first">First name</label><input autocomplete="given-name" id="first" maxlength="70" name="first_name" required=""/></div><div class="field"><label for="last">Last name</label><input autocomplete="family-name" id="last" maxlength="70" name="last_name" required=""/></div></div><div class="field" id="phonefield"><label for="phone">Mobile phone number (required)</label><input autocomplete="tel" id="phone" name="phone" placeholder="225-555-0123" inputmode="tel" maxlength="24" required type="tel"/></div><div class="field" id="emailfield"><label for="email">Email address (required)</label><input autocomplete="email" id="email" name="email" placeholder="you@example.com" required type="email"/></div><label class="consent"><input id="agree" required="" type="checkbox"/><span>I have read the <a href="/privacy" rel="noopener" target="_blank">Privacy Policy</a> and <a href="/terms" rel="noopener" target="_blank">Terms &amp; Conditions</a>. I authorize Quote Authority LLC (doing business as QuoteAuthority) to process my request and share my request details and contact information with a participating licensed insurance agency or professional who may contact me about the coverage I requested. I understand QuoteAuthority is not an insurance carrier and does not issue policies or binding quotes.</span></label>
+ <div class="sms-optin" id="smsOption" hidden><label class="consent"><input id="smsAgree" name="sms_consent_accepted" type="checkbox" disabled/><span><strong>Optional text updates:</strong> I agree to receive automated, non-promotional text messages from QuoteAuthority at the mobile number provided about my insurance request, including confirmation, status updates, and related service follow-up. Message frequency varies. Message and data rates may apply. Reply STOP to opt out or HELP for help. Consent is not required to submit my request or purchase services. See our <a href="/privacy" rel="noopener" target="_blank">Privacy Policy</a> and <a href="/terms" rel="noopener" target="_blank">Terms</a>.</span></label></div>
 diff --git a/src/funnel.js b/src/funnel.js
-index a6d88a2..e7d1b18 100644
+index a6d88a2..9f1d33d 100644
 --- a/src/funnel.js
 +++ b/src/funnel.js
-@@ -2,6 +2,7 @@ import { platformContext } from './platform.js';
+@@ -1,7 +1,9 @@
++import { validateLouisianaZip } from './louisiana-zips.js';
+ import { platformContext } from './platform.js';
  import { trackQuoteSubmission } from './analytics.js';
  import { requestJson, submitRequest } from './request.js';
  import { createVerification, submitVerifiedRequest } from './verification.js';
@@ -312,7 +371,7 @@ index a6d88a2..e7d1b18 100644
  let configPromise;
  function getFormConfig() {
    if (!configPromise) configPromise = requestJson('/api/config').then(config => {
-@@ -45,8 +46,9 @@ function markComplete(index, complete) {
+@@ -45,8 +47,9 @@ function markComplete(index, complete) {
    }
  }
  
@@ -323,7 +382,48 @@ index a6d88a2..e7d1b18 100644
    indicators[current].removeAttribute('aria-current');
    current = next;
    indicators[current].setAttribute('aria-current', 'step');
-@@ -180,7 +182,9 @@ form.addEventListener('submit',async e=>{
+@@ -79,20 +82,26 @@ function syncTypes(changed){
+ typeInputs.forEach(x=>x.addEventListener('change',()=>syncTypes(x)));
+ const zipInput=document.getElementById('zip');
+ const zipNotice=document.getElementById('zipNotice');
+-const louisianaZip=/^(700|701|70[3-8]|71[0-4])[0-9]{2}$/;
+ function checkServiceArea(){
+  const zip=zipInput.value.trim();
+- const outside=/^[0-9]{5}$/.test(zip) && !louisianaZip.test(zip);
+- zipNotice.hidden=!outside;
+- if(outside)zipInput.setAttribute('aria-invalid','true');
++ const result=validateLouisianaZip(zip);
++ const showError=zip.length===5 && !result.valid;
++ zipNotice.hidden=!showError;
++ zipNotice.textContent=showError?result.message:'';
++ zipInput.setCustomValidity(showError?result.message:'');
++ if(showError)zipInput.setAttribute('aria-invalid','true');
+  else zipInput.removeAttribute('aria-invalid');
+- return !outside;
++ const location=document.getElementById('zipLocation');
++ location.textContent=result.valid?result.location_label:'';
++ location.hidden=!result.valid;
++ return result.valid;
+ }
+ zipInput.addEventListener('input',checkServiceArea);
+ zipInput.addEventListener('blur',checkServiceArea);
+ function validStep(){
+  if(current===0 && !typeInputs.some(x=>x.checked)){msg.className='notice';msg.textContent='Please select at least one insurance type.';return false;}
+  if(current===0 && other.checked && !otherInputs.some(x=>x.checked)){msg.className='notice';msg.textContent='Please choose at least one Other coverage type.';return false;}
++ if(current===0)checkServiceArea();
+  const fields=[...steps[current].querySelectorAll('input,select')].filter(x=>x.required && !x.disabled);
+  for(const el of fields){if(!el.checkValidity()){el.reportValidity();return false;}}
+  if(current===0 && !checkServiceArea()){zipInput.focus();return false;}
+@@ -126,7 +135,7 @@ function updateAnswerColor(field) {
+   const value = field.value.trim();
+   let complete = value.length > 0 && field.validity.valid;
+   if (field === phone) complete = complete && Boolean(normalizeUSPhone(value));
+-  if (field === zipInput) complete = complete && louisianaZip.test(value);
++  if (field === zipInput) complete = complete && validateLouisianaZip(value).valid;
+   field.classList.toggle('answered', complete);
+ }
+ function refreshAnswerColors() {
+@@ -180,7 +189,9 @@ form.addEventListener('submit',async e=>{
    controls.forEach(control=>control.disabled=true);
    form.setAttribute('aria-busy','true');btn.textContent='Sending…';
    try{
@@ -333,7 +433,7 @@ index a6d88a2..e7d1b18 100644
      try { trackQuoteSubmission(result); } catch {}
      form.reset();clearSubmissionKey();syncTypes(null);
      steps.forEach(s=>s.classList.remove('active'));
-@@ -195,6 +199,7 @@ form.addEventListener('submit',async e=>{
+@@ -195,6 +206,7 @@ form.addEventListener('submit',async e=>{
      msg.replaceChildren(confirmation,result.test?'Thank you for testing QuoteAuthority. This is a preview request; no quote follow-up is needed.':'A licensed insurance professional will contact you to review your request.',reference);
      msg.focus({preventScroll:true});
    }catch(err){
@@ -341,6 +441,29 @@ index a6d88a2..e7d1b18 100644
      msg.className='notice';
      msg.textContent=err.message==='Failed to fetch'?'The connection dropped. Your information is still here. Please try again.':err.message;
      msg.focus({preventScroll:true});
+diff --git a/src/louisiana-zips.js b/src/louisiana-zips.js
+index 79b3794..af0d38e 100644
+--- a/src/louisiana-zips.js
++++ b/src/louisiana-zips.js
+@@ -722,8 +722,17 @@ const LOUISIANA_ZIP_CITIES = {
+   "71497": "Natchitoches"
+ };
+ 
+-function zipLocation(zip, fallbackState = "") {
++export function zipLocation(zip, fallbackState = "") {
+   const code = String(zip || "");
+   const city = Object.hasOwn(LOUISIANA_ZIP_CITIES, code) ? LOUISIANA_ZIP_CITIES[code] : "";
+   return { city, state: city ? "LA" : fallbackState, location_label: city ? `${city}, LA ${code}` : `${code}${fallbackState ? ", " + fallbackState : ""} (city unavailable)` };
+ }
++
++export function validateLouisianaZip(value) {
++  const zip = String(value || '').trim();
++  if (!/^[0-9]{5}$/.test(zip)) return { valid: false, message: 'Please enter a valid 5-digit ZIP code.' };
++  const location = zipLocation(zip);
++  if (location.city) return { valid: true, ...location, message: '' };
++  if (!/^(700|701|70[3-8]|71[0-4])[0-9]{2}$/.test(zip)) return { valid: false, message: 'We currently serve Louisiana only. Please enter a Louisiana ZIP code.' };
++  return { valid: false, message: 'ZIP code not found. Please check your Louisiana ZIP code.' };
++}
 diff --git a/src/matrix-routes.js b/src/matrix-routes.js
 new file mode 100644
 index 0000000..75ff4d8
@@ -747,13 +870,13 @@ index f9f6044..8b599ca 100644
  <h2>Your choices and requests</h2><p>You may contact us to ask about the personal information we hold or request correction or deletion, subject to applicable law and legitimate recordkeeping needs. To stop service-related email messages, contact us; certain transactional messages may still be needed to complete an active request.</p>
  <h2>Children</h2><p>This service is not intended for children under 18, and we do not knowingly solicit insurance requests from children.</p>
 diff --git a/src/public-form.js b/src/public-form.js
-index 142830d..5bcd47f 100644
+index 142830d..5903b57 100644
 --- a/src/public-form.js
 +++ b/src/public-form.js
 @@ -1,5 +1,5 @@
  // Public intake is dormant until BOTH the hosting audience and this flag are approved.
 -const PUBLIC_ASSETS = new Set(['/', '/privacy', '/terms', '/funnel.js', '/request.js', '/verification.js', '/platform.js', '/analytics.js']);
-+const PUBLIC_ASSETS = new Set(['/', '/privacy', '/terms', '/funnel.js', '/request.js', '/verification.js', '/platform.js', '/analytics.js','/collector.mjs','/attribution.mjs']);
++const PUBLIC_ASSETS = new Set(['/', '/privacy', '/terms', '/funnel.js', '/request.js', '/verification.js', '/platform.js', '/analytics.js','/collector.mjs','/attribution.mjs','/louisiana-zips.js']);
  const TURNSTILE_ACTION = 'quote_request';
  const TURNSTILE_ENDPOINT = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
  function publicFormConfig(env, url) {
@@ -782,10 +905,20 @@ index 0000000..92aa697
 +}
 +// Browser-reported lead events are funnel signals only, not authoritative lead counts.
 diff --git a/src/worker.js b/src/worker.js
-index fdc8ae0..0738a6a 100644
+index fdc8ae0..206e5cc 100644
 --- a/src/worker.js
 +++ b/src/worker.js
-@@ -346,7 +346,7 @@ async function listLeads(url, env, ctx, agent) {
+@@ -130,7 +130,8 @@ function leadInput(body) {
+   if (!first || !last) throw new RequestError(422, 'Enter your first and last name.');
+   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new RequestError(422, 'Enter a valid email address.');
+   if (!/^[2-9]\d{2}[2-9]\d{6}$/.test(phone)) throw new RequestError(422, 'Enter a valid US mobile number.');
+-  if (!/^[0-9]{5}$/.test(zip)) throw new RequestError(422, 'Enter a valid 5-digit ZIP code.');
++  const zipValidation = validateLouisianaZip(zip);
++  if (!zipValidation.valid) throw new RequestError(422, zipValidation.message);
+   if (!area) throw new RequestError(422, 'We currently accept insurance quote requests for Louisiana only. We cannot process requests for ZIP codes outside Louisiana at this time.');
+   if (!choices.length || choices.includes('Other') !== Boolean(other.length)) {
+     throw new RequestError(422, 'Choose at least one coverage type and any applicable Other options.');
+@@ -346,7 +347,7 @@ async function listLeads(url, env, ctx, agent) {
          WHERE hour >= ? GROUP BY platform ORDER BY total DESC, platform`)
          .bind(Math.floor(since / 3600000) * 3600000).all()).results : null;
    wakeNotifications(env, ctx, { agentId: agent.id });
@@ -794,7 +927,16 @@ index fdc8ae0..0738a6a 100644
      counts: Object.fromEntries(counts.results.map(row => [row.status, row.count])),
      matches: matches.results[0].count, offset, sources: sources.results, delivery: deliveryConfig(env),
      analytics: { traffic, summary: summary.results[0], campaigns: campaigns.results, coverages: coverages.results,
-@@ -626,7 +626,7 @@ async function appFetch(request, env, ctx, cookies) {
+@@ -422,7 +423,7 @@ async function updateLead(request, env, agent, actor, id) {
+     if (!/^[2-9]\d{2}[2-9]\d{6}$/.test(phone)) throw new RequestError(422, 'Enter a valid US phone number.');
+     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact.email)) throw new RequestError(422, 'Enter a valid email address.');
+     const area = SERVICE_AREAS.find(entry => entry.zip.test(contact.zip_code));
+-    if (!area || typeof input.currently_insured !== 'boolean') throw new RequestError(422, 'Choose insurance status and enter a supported ZIP code.');
++    if (!area || !validateLouisianaZip(contact.zip_code).valid || typeof input.currently_insured !== 'boolean') throw new RequestError(422, 'Choose insurance status and enter a supported ZIP code.');
+     contact.phone = '+1' + phone;
+     contact.state = area.state;
+     contact.currently_insured = Number(input.currently_insured);
+@@ -626,7 +627,7 @@ async function appFetch(request, env, ctx, cookies) {
        }
        const { method } = request;
        const intake = publicFormConfig(env, url);
@@ -803,7 +945,7 @@ index fdc8ae0..0738a6a 100644
        if (!actor.email && !publicRoute) {
          if (intake.enabled && path === '/agent' && (method === 'GET' || method === 'HEAD')) {
            return new Response(method === 'HEAD' ? null : assets['/agent-signin'].body,
-@@ -661,6 +661,14 @@ async function appFetch(request, env, ctx, cookies) {
+@@ -661,6 +662,14 @@ async function appFetch(request, env, ctx, cookies) {
        if (method === 'POST' || method === 'PATCH') {
          if (request.headers.get('origin') !== url.origin) throw new RequestError(403, 'Open the form or portal directly to continue.');
        }
@@ -818,7 +960,7 @@ index fdc8ae0..0738a6a 100644
        if (method === 'POST' && path === '/api/traffic') {
          if (!intake.enabled) return json({ error: 'Not available' }, 404);
          if (request.headers.get('DNT') === '1' || request.headers.get('Sec-GPC') === '1'
-@@ -675,6 +683,7 @@ async function appFetch(request, env, ctx, cookies) {
+@@ -675,6 +684,7 @@ async function appFetch(request, env, ctx, cookies) {
          return json({ counted: true });
        }
        if (method === 'POST' && path === '/api/leads') return await submitLead(request, env, ctx, actor, intake.enabled);
