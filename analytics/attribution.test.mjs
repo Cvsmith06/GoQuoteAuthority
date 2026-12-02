@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import {classifyTraffic} from './attribution.mjs';
+const cases = [
+  [
+    "?utm_source=fb&utm_medium=paid_social",
+    "",
+    "facebook",
+    "paid"
+  ],
+  [
+    "?utm_source=ig&utm_medium=organic",
+    "",
+    "instagram",
+    "organic"
+  ],
+  [
+    "?fbclid=abc",
+    "",
+    "meta",
+    "unknown"
+  ],
+  [
+    "?gclid=abc",
+    "",
+    "google",
+    "paid"
+  ],
+  [
+    "?msclkid=abc",
+    "",
+    "bing",
+    "paid"
+  ],
+  [
+    "?ttclid=abc",
+    "",
+    "tiktok",
+    "paid"
+  ],
+  [
+    "",
+    "https://www.google.com/",
+    "google",
+    "organic"
+  ],
+  [
+    "",
+    "https://l.facebook.com/",
+    "facebook",
+    "unknown"
+  ],
+  [
+    "",
+    "",
+    "direct",
+    "direct"
+  ],
+  [
+    "",
+    "https://example.org/",
+    "referral",
+    "referral"
+  ],
+  [
+    "",
+    "https://goquoteauthority.com/",
+    "unknown",
+    "unknown"
+  ]
+];
+for (const [search,referrer,source,medium] of cases) assert.deepEqual(classifyTraffic({search,referrer}),{source,medium});
+console.log(cases.length+' attribution cases passed');
