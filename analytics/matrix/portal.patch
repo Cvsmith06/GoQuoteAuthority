@@ -1,5 +1,5 @@
 diff --git a/scripts/build.mjs b/scripts/build.mjs
-index bb555a2..85fa080 100644
+index bb555a2..420c2ee 100644
 --- a/scripts/build.mjs
 +++ b/scripts/build.mjs
 @@ -3,6 +3,8 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -11,21 +11,23 @@ index bb555a2..85fa080 100644
    ['/', 'funnel.html', 'text/html'],
    ['/agent', 'portal.html', 'text/html'],
    ['/agent-signin', 'agent-signin.html', 'text/html'],
-@@ -30,5 +32,7 @@ const source = await readFile(new URL('src/worker.js', root), 'utf8');
+@@ -30,5 +32,9 @@ const source = await readFile(new URL('src/worker.js', root), 'utf8');
  const publicFormSource = await readFile(new URL('src/public-form.js', root), 'utf8');
  const emailSource = await readFile(new URL('src/email.js', root), 'utf8');
  const emailLogoBase64 = (await readFile(new URL('src/assets/quoteauthority-shield.png', root))).toString('base64');
 +const matrixCode = (await Promise.all(['matrix.mjs','matrix-rpc.mjs','matrix-routes.js','validate-event.mjs'].map(async name =>
-+  (await readFile(new URL('src/' + name, root), 'utf8')).replaceAll('export ', '')))).join('\n');
++  (await readFile(new URL('src/' + name, root), 'utf8'))
++    .replace("import { platformSource } from './platform.js';", '')
++    .replaceAll('export ', '')))).join('\n');
  await writeFile(new URL('dist/server/index.js', root), 'const assets = ' + JSON.stringify(assets) + ';\n'
 -  + 'const emailLogoBase64 = ' + JSON.stringify(emailLogoBase64) + ';\n' + emailSource + '\n' + publicFormSource + '\n' + portalAuthSource + '\n' + zipSource + '\n' + smsSource + '\n' + platformSourceCode + '\n' + source);
 +  + 'const emailLogoBase64 = ' + JSON.stringify(emailLogoBase64) + ';\n' + emailSource + '\n' + matrixCode + '\n' + publicFormSource + '\n' + portalAuthSource + '\n' + zipSource + '\n' + smsSource + '\n' + platformSourceCode + '\n' + source);
 diff --git a/scripts/matrix.test.mjs b/scripts/matrix.test.mjs
 new file mode 100644
-index 0000000..a15f0e3
+index 0000000..fa3c098
 --- /dev/null
 +++ b/scripts/matrix.test.mjs
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,56 @@
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
 +import {buildOwnerMatrix} from '../src/matrix.mjs';
@@ -38,9 +40,25 @@ index 0000000..a15f0e3
 +  const spend=[{platform:'Meta',campaign_name:'bundle',spend:400}];
 +  const report=buildOwnerMatrix(leads,values,spend,[],[],60);
 +  assert.deepEqual(report.groups.agent.map(a=>a.sold),[6,2]);
-+  assert.deepEqual([report.cpl,spend[0].paidCpl,report.qualifiedCpl,report.total.contacted,report.total.quoted,report.gross,report.contribution,report.profit],[20,20,20,18,16,1000,560,500]);
++  assert.deepEqual([report.cpl,report.spend[0].paidCpl,report.qualifiedCpl,report.total.contacted,report.total.quoted,report.gross,report.contribution,report.profit],[20,20,20,18,16,1000,560,500]);
 +  assert.equal(buildOwnerMatrix(leads,values.slice(1),spend,[],[]).profit,null);
 +  assert.equal(buildOwnerMatrix(leads,[],[],[],[]).cpl,null);
++});
++test('paid Meta attribution and platform aliases reconcile without splitting campaign lead counts',()=>{
++  const leads=[
++    {id:'1',source:'Meta (unspecified)',campaign:'Bundle',attribution:'{"utm_medium":" paid_social "}'},
++    {id:'2',source:'Instagram',campaign:'Bundle',attribution:'{"utm_medium":"paid_social"}'},
++    {id:'3',source:'Facebook',campaign:'Bundle',attribution:'{"fbclid":"organic-click"}'},
++  ];
++  const spend=[
++    {platform:'Meta',campaign_name:'Bundle',spend:20,impressions:1000,clicks:20},
++    {platform:' meta ads ',campaign_name:' bundle ',spend:30,impressions:1500,clicks:null},
++  ];
++  const report=buildOwnerMatrix(leads,[],spend,[],[]);
++  assert.equal(report.spend.length,1);
++  assert.deepEqual(report.spend[0],{platform:'Meta',campaign_name:'Bundle',spend:50,impressions:2500,clicks:null,paidLeads:2,paidCpl:25});
++  assert.equal(report.ad,50);
++  assert.equal(spend[0].paidLeads,undefined);
 +});
 +test('matrix is restricted to owner and can query the live schema of a fresh portal database', async()=>{
 +  const env={DB:localDatabase(),PRIMARY_AGENT_EMAIL:'owner@example.test'};
@@ -54,6 +72,16 @@ index 0000000..a15f0e3
 +    assert.equal((await get(null)).status,401);
 +    assert.equal((await get('agent@example.test')).status,403);
 +    const response=await get(env.PRIMARY_AGENT_EMAIL);assert.equal(response.status,200);assert.equal((await response.json()).total.leads,0);
++    let saved;
++    global.fetch=async(_url,options)=>{saved=JSON.parse(options.body);return new Response(null,{status:204});};
++    const save=body=>worker.fetch(new Request('https://test.invalid/api/agent/matrix',{
++      method:'POST',headers:{Origin:'https://test.invalid','Content-Type':'application/json','oai-authenticated-user-email':env.PRIMARY_AGENT_EMAIL,'oai-authenticated-user-id':env.PRIMARY_AGENT_EMAIL},
++      body:JSON.stringify(body),
++    }),env,{});
++    const expense={kind:'spend',date:'2026-12-01',platform:' meta ads ',campaign:' Bundle ',spend:10,impressions:null,clicks:null};
++    assert.equal((await save({...expense,platform:123})).status,422);
++    assert.equal((await save(expense)).status,200);
++    assert.equal(saved.args.p,'Meta');assert.equal(saved.args.c,'Bundle');
 +  }finally{global.fetch=original;env.DB.close();}
 +});
 diff --git a/src/analytics.js b/src/analytics.js
@@ -183,10 +211,10 @@ index a6d88a2..1654b9e 100644
      msg.focus({preventScroll:true});
 diff --git a/src/matrix-routes.js b/src/matrix-routes.js
 new file mode 100644
-index 0000000..46cef60
+index 0000000..75ff4d8
 --- /dev/null
 +++ b/src/matrix-routes.js
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,49 @@
 +async function ownerMatrix(request,url,env,actor) {
 +  const agent=await agentFor(env,actor);
 +  if(agent.id!=='primary')throw new RequestError(403,'Owner access required.');
@@ -195,10 +223,11 @@ index 0000000..46cef60
 +  const money=x=>x===null || (typeof x==='number' && Number.isFinite(x) && x>=0 && x<1e9 && Math.abs(x*100-Math.round(x*100))<0.0001);
 +  if(request.method==='POST'){
 +    const x=await readJson(request);
++    if(!x || typeof x!=='object' || Array.isArray(x))throw new RequestError(422,'Check the reporting fields.');
 +    if(x.kind==='spend'){
-+      if(!date(x.date)||!x.platform?.trim()||!x.campaign?.trim()||x.platform.length>80||x.campaign.length>120||x.spend===null||!money(x.spend)||
++      if(!date(x.date)||typeof x.platform!=='string'||!x.platform.trim()||typeof x.campaign!=='string'||!x.campaign.trim()||x.platform.length>80||x.campaign.length>120||x.spend===null||!money(x.spend)||
 +        ![x.impressions,x.clicks].every(n=>n===null || Number.isSafeInteger(n)&&n>=0&&n<2147483648))throw new RequestError(422,'Check the daily spend fields.');
-+      await call('qa_matrix_set_spend',{d:x.date,p:x.platform,c:x.campaign,amount:x.spend,views:x.impressions,taps:x.clicks});
++      await call('qa_matrix_set_spend',{d:x.date,p:matrixPlatform(x.platform),c:x.campaign.trim(),amount:x.spend,views:x.impressions,taps:x.clicks});
 +    }else if(x.kind==='overhead'){
 +      if(!date(x.date)||typeof x.category!=='string'||!x.category.trim()||x.category.length>80||x.amount===null||!money(x.amount))throw new RequestError(422,'Check the expense fields.');
 +      await call('qa_matrix_set_overhead',{d:x.date,c:x.category,amount:x.amount});
@@ -258,11 +287,40 @@ index 0000000..6723572
 +}
 diff --git a/src/matrix.mjs b/src/matrix.mjs
 new file mode 100644
-index 0000000..13c9671
+index 0000000..a204722
 --- /dev/null
 +++ b/src/matrix.mjs
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,68 @@
++import { platformSource } from './platform.js';
++
++export function matrixPlatform(value) {
++  const source = String(value || '').trim().toLowerCase().replace(/[ _-]+ads$/, '');
++  const aliases = { 'meta (unspecified)': 'meta', 'x / twitter': 'twitter', 'microsoft advertising': 'microsoft' };
++  const name = platformSource({ utm_source: aliases[source] || source });
++  if (name === 'Meta (unspecified)') return 'Meta';
++  return name === 'Other campaign' ? source : name;
++}
++
++function campaignExpenses(spend) {
++  const campaigns = new Map();
++  for (const entry of spend) {
++    const platform = matrixPlatform(entry.platform);
++    const campaign = String(entry.campaign_name || '').trim();
++    const key = JSON.stringify([platform, campaign.toLowerCase()]);
++    if (!campaigns.has(key)) {
++      campaigns.set(key, { platform, campaign_name: campaign, spend: 0, impressions: 0, clicks: 0 });
++    }
++    const total = campaigns.get(key);
++    total.spend = Math.round((total.spend + Number(entry.spend)) * 100) / 100;
++    for (const field of ['impressions', 'clicks']) {
++      total[field] = total[field] == null || entry[field] == null ? null : total[field] + Number(entry[field]);
++    }
++  }
++  return [...campaigns.values()];
++}
++
 +export function buildOwnerMatrix(leads, values, spend, funnel, traffic, overhead=null) {
++  spend = campaignExpenses(spend);
 +  const records=new Map(values.map(v=>[v.lead_id,v]));
 +  const groups={source:new Map(),zip:new Map(),city:new Map(),agent:new Map(),campaign:new Map()};
 +  function fresh(name){return {name,leads:0,contacted:0,quoted:0,sold:0,qualified:0,invalid:0,duplicate:0,unreviewed:0,revenueEntries:0,costEntries:0,revenue:0,cost:0,minutes:0,timed:0};}
@@ -291,8 +349,8 @@ index 0000000..13c9671
 +  for(const entry of spend){
 +    const channel=normalize(entry.platform), campaign=normalize(entry.campaign_name);
 +    const matched=leads.filter(lead=>{
-+      const tags=JSON.parse(lead.attribution || '{}'), source=normalize(lead.source);
-+      const paid=tags.google_click || /^(cpc|ppc|cpm|paid|paid[-_ ]?(social|search|media))$/i.test(tags.utm_medium || '');
++      const tags=JSON.parse(lead.attribution || '{}'), source=normalize(matrixPlatform(lead.source));
++      const paid=tags.google_click || /^(cpc|ppc|cpm|display|paid|paid[-_ ]?(social|search|media))$/i.test((tags.utm_medium || '').trim());
 +      return paid && normalize(lead.campaign)===campaign && (source===channel || channel==='meta' && ['facebook','instagram','meta'].includes(source));
 +    });
 +    entry.paidLeads=matched.length;entry.paidCpl=ratio(entry.spend,matched.length);
