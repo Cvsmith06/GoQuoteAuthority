@@ -360,7 +360,7 @@ index 0000000..a204722
 +    overhead,contribution,profit:contribution!=null && overhead!=null?contribution-overhead:null};
 +}
 diff --git a/src/portal.html b/src/portal.html
-index 8e57fc5..e4242ad 100644
+index 8e57fc5..9c64b3b 100644
 --- a/src/portal.html
 +++ b/src/portal.html
 @@ -15,14 +15,15 @@
@@ -369,11 +369,11 @@ index 8e57fc5..e4242ad 100644
  [data-status="New"], .status-select option[value="New"], .status-select:has(option[value="New"]:checked) { --status-color: #df182c; --status-ink: white; }
 -[data-status="Contacted"], .status-select option[value="Contacted"], .status-select:has(option[value="Contacted"]:checked) { --status-color: #f0eaff; --status-ink: #6a4691; }
 -[data-status="Quoted"], .status-select option[value="Quoted"], .status-select:has(option[value="Quoted"]:checked) { --status-color: #ffdf18; --status-ink: #182436; }
-+[data-status="Contacted"], .status-select option[value="Contacted"], .status-select:has(option[value="Contacted"]:checked) { --status-color: #7c3aed; --status-ink: white; }
-+[data-status="Quoted"], .status-select option[value="Quoted"], .status-select:has(option[value="Quoted"]:checked) { --status-color: #fff000; --status-ink: #182436; }
++[data-status="Contacted"], .status-select option[value="Contacted"], .status-select:has(option[value="Contacted"]:checked) { --status-color: #fff000; --status-ink: #182436; }
++[data-status="Quoted"], .status-select option[value="Quoted"], .status-select:has(option[value="Quoted"]:checked) { --status-color: #7c3aed; --status-ink: white; }
  [data-status="Sold"], .status-select option[value="Sold"], .status-select:has(option[value="Sold"]:checked) { --status-color: #22e65f; --status-ink: #12351e; }
 -[data-status="DNR"], .status-select option[value="DNR"], .status-select:has(option[value="DNR"]:checked) { --status-color: #f8eee5; --status-ink: #855b33; }
-+[data-status="DNR"], .status-select option[value="DNR"], .status-select:has(option[value="DNR"]:checked) { --status-color: #142d50; --status-ink: white; }
++[data-status="DNR"], .status-select option[value="DNR"], .status-select:has(option[value="DNR"]:checked) { --status-color: #203b5e; --status-ink: white; }
  .status, .status-select option:not([value=""]), .status-select:has(option:checked:not([value=""])) {
    background-color: var(--status-color, #525e6c);
    color: var(--status-ink, white);
@@ -420,9 +420,20 @@ index 8e57fc5..e4242ad 100644
  <section class="section-row"><h3>Activity</h3><ul class="updates" id="events"></ul></section></div></div>
  </div>
 diff --git a/src/portal.js b/src/portal.js
-index 0721e0a..cb9ddef 100644
+index 0721e0a..748563d 100644
 --- a/src/portal.js
 +++ b/src/portal.js
+@@ -6,8 +6,8 @@ const zone = new Intl.DateTimeFormat('en-US', {
+ });
+ const statuses = [
+   { value: 'New', label: 'New', dot: '🔴' },
+-  { value: 'Contacted', label: 'Contacted' },
+-  { value: 'Quoted', label: 'Quoted', dot: '🟡' },
++  { value: 'Contacted', label: 'Contacted', dot: '🟡' },
++  { value: 'Quoted', label: 'Quoted', dot: '🟣' },
+   { value: 'Sold', label: 'Sold' },
+   { value: 'DNR', label: 'Did not respond' },
+ ];
 @@ -186,6 +186,12 @@ function renderAnalytics(counts, sources, a) {
  }
  function buildRow(lead) {
