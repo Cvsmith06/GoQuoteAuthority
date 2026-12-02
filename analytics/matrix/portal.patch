@@ -1,0 +1,540 @@
+diff --git a/scripts/build.mjs b/scripts/build.mjs
+index bb555a2..85fa080 100644
+--- a/scripts/build.mjs
++++ b/scripts/build.mjs
+@@ -3,6 +3,8 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+ const root = new URL('../', import.meta.url);
+ const assets = {};
+ for (const [route, file, type] of [
++  ['/collector.mjs','collector.mjs','text/javascript'],
++  ['/attribution.mjs','attribution.mjs','text/javascript'],
+   ['/', 'funnel.html', 'text/html'],
+   ['/agent', 'portal.html', 'text/html'],
+   ['/agent-signin', 'agent-signin.html', 'text/html'],
+@@ -30,5 +32,7 @@ const source = await readFile(new URL('src/worker.js', root), 'utf8');
+ const publicFormSource = await readFile(new URL('src/public-form.js', root), 'utf8');
+ const emailSource = await readFile(new URL('src/email.js', root), 'utf8');
+ const emailLogoBase64 = (await readFile(new URL('src/assets/quoteauthority-shield.png', root))).toString('base64');
++const matrixCode = (await Promise.all(['matrix.mjs','matrix-rpc.mjs','matrix-routes.js','validate-event.mjs'].map(async name =>
++  (await readFile(new URL('src/' + name, root), 'utf8')).replaceAll('export ', '')))).join('\n');
+ await writeFile(new URL('dist/server/index.js', root), 'const assets = ' + JSON.stringify(assets) + ';\n'
+-  + 'const emailLogoBase64 = ' + JSON.stringify(emailLogoBase64) + ';\n' + emailSource + '\n' + publicFormSource + '\n' + portalAuthSource + '\n' + zipSource + '\n' + smsSource + '\n' + platformSourceCode + '\n' + source);
++  + 'const emailLogoBase64 = ' + JSON.stringify(emailLogoBase64) + ';\n' + emailSource + '\n' + matrixCode + '\n' + publicFormSource + '\n' + portalAuthSource + '\n' + zipSource + '\n' + smsSource + '\n' + platformSourceCode + '\n' + source);
+diff --git a/scripts/matrix.test.mjs b/scripts/matrix.test.mjs
+new file mode 100644
+index 0000000..a15f0e3
+--- /dev/null
++++ b/scripts/matrix.test.mjs
+@@ -0,0 +1,30 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {buildOwnerMatrix} from '../src/matrix.mjs';
++import {localDatabase} from './sqlite.mjs';
++import worker from '../dist/server/index.js';
++
++test('two agent cohorts reconcile with revenue, costs and paid attribution',()=>{
++  const leads=Array.from({length:20},(_,i)=>({id:String(i),contacted:i<18,quoted:i<16,sold:i<6||i===10||i===11,agent:i<10?'A':'B',source:'Instagram',zip:'70818',city:'Central',campaign:'bundle',attribution:'{"utm_medium":"paid_social"}'}));
++  const values=leads.map(l=>({lead_id:l.id,revenue:50,direct_cost:2,quality:'qualified'}));
++  const spend=[{platform:'Meta',campaign_name:'bundle',spend:400}];
++  const report=buildOwnerMatrix(leads,values,spend,[],[],60);
++  assert.deepEqual(report.groups.agent.map(a=>a.sold),[6,2]);
++  assert.deepEqual([report.cpl,spend[0].paidCpl,report.qualifiedCpl,report.total.contacted,report.total.quoted,report.gross,report.contribution,report.profit],[20,20,20,18,16,1000,560,500]);
++  assert.equal(buildOwnerMatrix(leads,values.slice(1),spend,[],[]).profit,null);
++  assert.equal(buildOwnerMatrix(leads,[],[],[],[]).cpl,null);
++});
++test('matrix is restricted to owner and can query the live schema of a fresh portal database', async()=>{
++  const env={DB:localDatabase(),PRIMARY_AGENT_EMAIL:'owner@example.test'};
++  const original=global.fetch;
++  try{
++    const {privateKey}=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
++    env.ANALYTICS_REPORT_KEY=JSON.stringify(await crypto.subtle.exportKey('jwk',privateKey));
++    global.fetch=async()=>Response.json({fromMs:0,toMs:2e12,spend:[],funnel:[],overhead:null});
++    const get=(email)=>worker.fetch(new Request('https://test.invalid/api/agent/matrix?start=2026-12-01&end=2026-12-02',{headers:email?{'oai-authenticated-user-email':email,'oai-authenticated-user-id':email}:{}}),env,{});
++    await env.DB.prepare('INSERT INTO agents VALUES(?,?,?)').bind('second','Second','agent@example.test').run();
++    assert.equal((await get(null)).status,401);
++    assert.equal((await get('agent@example.test')).status,403);
++    const response=await get(env.PRIMARY_AGENT_EMAIL);assert.equal(response.status,200);assert.equal((await response.json()).total.leads,0);
++  }finally{global.fetch=original;env.DB.close();}
++});
+diff --git a/src/analytics.js b/src/analytics.js
+index 771c56f..98bd384 100644
+--- a/src/analytics.js
++++ b/src/analytics.js
+@@ -38,12 +38,19 @@ export function startAnalytics(win = window, doc = document) {
+   win['ga-disable-' + MEASUREMENT_ID] = disabled;
+   const choice = doc.getElementById('analyticsChoice');
+   const status = doc.getElementById('analyticsChoiceStatus');
++  const pref=doc.getElementById('funnelPreference');
++  if(pref && win.location.pathname==='/privacy'){
++    try{pref.checked=!disabled && win.localStorage.getItem('qa-funnel-opt-in')==='yes';}catch{}
++    pref.disabled=disabled;
++    pref.onchange=()=>{try{win.localStorage.setItem('qa-funnel-opt-in',pref.checked?'yes':'no');}catch{pref.checked=false;}};
++  }
+   if (choice) {
+     choice.textContent = disabled ? 'Analytics disabled in this browser' : 'Disable analytics in this browser';
+     choice.disabled = disabled;
+     choice.onclick = () => {
+       win['ga-disable-' + MEASUREMENT_ID] = true;
+       enabled = false;
++      if(pref){pref.checked=false;pref.disabled=true;}
+       let saved = true;
+       try { win.localStorage.setItem(OPT_OUT, 'true'); } catch { saved = false; }
+       for (const cookie of doc.cookie.split(';')) {
+diff --git a/src/attribution.mjs b/src/attribution.mjs
+new file mode 100644
+index 0000000..7c6658e
+--- /dev/null
++++ b/src/attribution.mjs
+@@ -0,0 +1,24 @@
++// Pure source classification. No network requests, cookies or personal data.
++export function classifyTraffic({search='',referrer=''}={}) {
++ const p=new URLSearchParams(search);
++ const s=(p.get('utm_source')||'').trim().toLowerCase();
++ const m=(p.get('utm_medium')||'').trim().toLowerCase();
++ const aliases={fb:'facebook',facebook:'facebook',ig:'instagram',instagram:'instagram',meta:'meta',google:'google',bing:'bing',microsoft:'bing',tiktok:'tiktok',youtube:'youtube',email:'email'};
++ const medium=['cpc','ppc','paid','paid_social','paid_search','paid-social','paid-search','display','cpm'].includes(m)?'paid':m==='organic'?'organic':m==='email'?'email':m==='referral'?'referral':'unknown';
++ if(s)return {source:aliases[s]||'other',medium};
++ if(p.has('gclid')||p.has('gbraid')||p.has('wbraid'))return {source:'google',medium:'paid'};
++ if(p.has('msclkid'))return {source:'bing',medium:'paid'};
++ if(p.has('ttclid'))return {source:'tiktok',medium:'paid'};
++ let host='';
++ try{host=new URL(referrer).hostname.toLowerCase()}catch{}
++ const domain=d=>host===d||host.endsWith('.'+d);
++ if(domain('facebook.com')||domain('fb.com'))return {source:'facebook',medium:'unknown'};
++ if(domain('instagram.com'))return {source:'instagram',medium:'unknown'};
++ if(p.has('fbclid'))return {source:'meta',medium:'unknown'};
++ if(domain('google.com'))return {source:'google',medium:'organic'};
++ if(domain('bing.com'))return {source:'bing',medium:'organic'};
++ if(domain('youtube.com'))return {source:'youtube',medium:'referral'};
++ if(domain('tiktok.com'))return {source:'tiktok',medium:'unknown'};
++ if(domain('goquoteauthority.com'))return {source:'unknown',medium:'unknown'};
++ return host?{source:'referral',medium:'referral'}:{source:'direct',medium:'direct'};
++}
+diff --git a/src/collector.mjs b/src/collector.mjs
+new file mode 100644
+index 0000000..a5ea64b
+--- /dev/null
++++ b/src/collector.mjs
+@@ -0,0 +1,24 @@
++import {classifyTraffic} from './attribution.mjs';
++// Collection is opt-in and disabled until a reviewed endpoint is supplied.
++// Visit identifiers are page-scoped; no persistent cookies or cross-site IDs.
++export function installCollector({endpoint,consent=false}={}) {
++ if(!consent || !endpoint || !globalThis.crypto?.randomUUID) return ()=>{};
++ const url=new URL(endpoint,location.origin);
++ if(url.protocol!=='https:' || url.origin!==location.origin) throw new Error('Use an approved same-origin HTTPS collector');
++ const visit_id=crypto.randomUUID();
++ const attribution=classifyTraffic({search:location.search,referrer:document.referrer});
++ const device=matchMedia('(max-width: 767px)').matches?'mobile':'desktop';
++ const allowed=new Set(['page_view','form_start','step_complete','submit_attempt','submit_error','lead']);
++ const send=({event,step})=>{
++  if(!allowed.has(event))return;
++  try{if(localStorage.getItem('qa-funnel-opt-in')!=='yes'||localStorage.getItem('qa-analytics-disabled')==='true'||navigator.globalPrivacyControl||navigator.doNotTrack==='1')return;}catch{return;}
++  if(event==='step_complete'&&![1,2,3].includes(step))return;
++  // Lead counts must be reconciled with server-confirmed submissions.
++  const payload={event_id:crypto.randomUUID(),visit_id,event_name:event,step:event==='step_complete'?step:null,...attribution,device};
++  fetch(url.href,{method:'POST',headers:{'Content-Type':'application/json','x-qa-consent':'yes'},body:JSON.stringify(payload),keepalive:true,credentials:'omit'}).catch(()=>{});
++ };
++ const listener=e=>send(e.detail||{});
++ window.addEventListener('qa:analytics',listener);
++ send({event:'page_view'});
++ return ()=>window.removeEventListener('qa:analytics',listener);
++}
+diff --git a/src/funnel.js b/src/funnel.js
+index a6d88a2..1654b9e 100644
+--- a/src/funnel.js
++++ b/src/funnel.js
+@@ -45,8 +45,17 @@ function markComplete(index, complete) {
+   }
+ }
+ 
++function funnelSignal(event, step) {
++  window.dispatchEvent(new CustomEvent('qa:analytics',{detail:{event,step}}));
++}
++try {
++  if(localStorage.getItem('qa-funnel-opt-in')==='yes' && !navigator.globalPrivacyControl && navigator.doNotTrack!=='1'){
++    const tracking=import('./collector.mjs').then(m=>m.installCollector({endpoint:'/api/form-event',consent:true})).catch(()=>{});
++    form.addEventListener('input',()=>tracking.then(()=>funnelSignal('form_start')),{once:true});
++  }
++} catch {}
+ function show(next) {
+-  if (next > current) markComplete(current, true);
++  if (next > current) { markComplete(current, true); funnelSignal('step_complete', current+1); }
+   indicators[current].removeAttribute('aria-current');
+   current = next;
+   indicators[current].setAttribute('aria-current', 'step');
+@@ -180,7 +189,9 @@ form.addEventListener('submit',async e=>{
+   controls.forEach(control=>control.disabled=true);
+   form.setAttribute('aria-busy','true');btn.textContent='Sending…';
+   try{
++    funnelSignal('submit_attempt');
+     const result=await submitVerifiedRequest(verification,data,submitRequest);
++    if(!result.test){funnelSignal('step_complete',3);funnelSignal('lead');}
+     try { trackQuoteSubmission(result); } catch {}
+     form.reset();clearSubmissionKey();syncTypes(null);
+     steps.forEach(s=>s.classList.remove('active'));
+@@ -195,6 +206,7 @@ form.addEventListener('submit',async e=>{
+     msg.replaceChildren(confirmation,result.test?'Thank you for testing QuoteAuthority. This is a preview request; no quote follow-up is needed.':'A licensed insurance professional will contact you to review your request.',reference);
+     msg.focus({preventScroll:true});
+   }catch(err){
++    funnelSignal('submit_error');
+     msg.className='notice';
+     msg.textContent=err.message==='Failed to fetch'?'The connection dropped. Your information is still here. Please try again.':err.message;
+     msg.focus({preventScroll:true});
+diff --git a/src/matrix-routes.js b/src/matrix-routes.js
+new file mode 100644
+index 0000000..46cef60
+--- /dev/null
++++ b/src/matrix-routes.js
+@@ -0,0 +1,48 @@
++async function ownerMatrix(request,url,env,actor) {
++  const agent=await agentFor(env,actor);
++  if(agent.id!=='primary')throw new RequestError(403,'Owner access required.');
++  const call=(rpc,args)=>matrixRpc(env.ANALYTICS_REPORT_KEY,rpc,args);
++  const date=s=>typeof s==='string' && /^\d{4}-\d\d-\d\d$/.test(s) && Number.isFinite(Date.parse(s)) && new Date(s).toISOString().startsWith(s);
++  const money=x=>x===null || (typeof x==='number' && Number.isFinite(x) && x>=0 && x<1e9 && Math.abs(x*100-Math.round(x*100))<0.0001);
++  if(request.method==='POST'){
++    const x=await readJson(request);
++    if(x.kind==='spend'){
++      if(!date(x.date)||!x.platform?.trim()||!x.campaign?.trim()||x.platform.length>80||x.campaign.length>120||x.spend===null||!money(x.spend)||
++        ![x.impressions,x.clicks].every(n=>n===null || Number.isSafeInteger(n)&&n>=0&&n<2147483648))throw new RequestError(422,'Check the daily spend fields.');
++      await call('qa_matrix_set_spend',{d:x.date,p:x.platform,c:x.campaign,amount:x.spend,views:x.impressions,taps:x.clicks});
++    }else if(x.kind==='overhead'){
++      if(!date(x.date)||typeof x.category!=='string'||!x.category.trim()||x.category.length>80||x.amount===null||!money(x.amount))throw new RequestError(422,'Check the expense fields.');
++      await call('qa_matrix_set_overhead',{d:x.date,c:x.category,amount:x.amount});
++    }else if(x.kind==='value'){
++      if(!UUID.test(x.id)||![null,'qualified','invalid','duplicate'].includes(x.quality)||!money(x.revenue)||!money(x.cost))throw new RequestError(422,'Check the lead assessment.');
++      if(!await env.DB.prepare('SELECT id FROM leads WHERE id=?').bind(x.id).first())throw new RequestError(404,'Lead unavailable.');
++      await call('qa_matrix_set_value',{id:x.id,q:x.quality,r:x.revenue,c:x.cost});
++    }else throw new RequestError(422,'Unknown reporting action.');
++    return json({saved:true});
++  }
++  if(request.method!=='GET')throw new RequestError(405,'Unsupported method.');
++  if(url.searchParams.has('lead')){
++    const id=url.searchParams.get('lead');if(!UUID.test(id))throw new RequestError(422,'Invalid lead.');
++    return json((await call('qa_matrix_values',{ids:[id]}))[0]||{});
++  }
++  const start=url.searchParams.get('start'),end=url.searchParams.get('end');
++  if(!date(start)||!date(end)||end<start||Date.parse(end)-Date.parse(start)>365*86400000)throw new RequestError(422,'Choose up to 366 calendar days.');
++  const inputs=await call('qa_matrix_inputs',{start_day:start,end_day:new Date(Date.parse(end)+86400000).toISOString().slice(0,10)});
++  const bounds=[inputs.fromMs,inputs.toMs],leads=[],values=[];
++  let after='';
++  while(true){
++    const page=(await env.DB.prepare(`SELECT l.id,l.created_at,l.source,l.campaign,l.attribution,l.state,l.zip_code zip,coalesce(a.display_name,l.agent_id) agent,
++       max(l.status in ('Contacted','Quoted','Sold'),coalesce(max(e.status in ('Contacted','Quoted','Sold')),0)) contacted,
++       max(l.status in ('Quoted','Sold'),coalesce(max(e.status in ('Quoted','Sold')),0)) quoted,
++       max(l.status='Sold',coalesce(max(e.status='Sold'),0)) sold,
++       min(case when e.status in ('Contacted','Quoted','Sold') and e.created_at>=l.created_at then e.created_at end) firstContact
++       FROM leads l LEFT JOIN agents a ON a.id=l.agent_id LEFT JOIN lead_events e ON e.lead_id=l.id
++       WHERE l.created_at>=? AND l.created_at<? AND l.id>? AND NOT (${TEST_LEAD})
++       GROUP BY l.id ORDER BY l.id LIMIT 250`).bind(...bounds,after).all()).results;
++    if(!page.length)break;
++    values.push(...await call('qa_matrix_values',{ids:page.map(x=>x.id)}));leads.push(...page.map(row=>({...row,city:zipLocation(row.zip,row.state).city || 'City unavailable'})));after=page.at(-1).id;
++    if(page.length<250)break;
++  }
++  const traffic=(await env.DB.prepare('SELECT platform,sum(page_views) views FROM platform_traffic WHERE hour>=? AND hour<? GROUP BY platform ORDER BY views DESC').bind(...bounds).all()).results;
++  return json(buildOwnerMatrix(leads,values,inputs.spend,inputs.funnel,traffic,inputs.overhead));
++}
+diff --git a/src/matrix-rpc.mjs b/src/matrix-rpc.mjs
+new file mode 100644
+index 0000000..6723572
+--- /dev/null
++++ b/src/matrix-rpc.mjs
+@@ -0,0 +1,15 @@
++export async function matrixRpc(privateJwk, rpc, args) {
++  const body=JSON.stringify({rpc,args});
++  return matrixTransport(privateJwk,body);
++}
++
++export async function matrixTransport(privateJwk, body, collectorKey) {
++  const timestamp=String(Date.now());
++  const key=await crypto.subtle.importKey('jwk',JSON.parse(privateJwk),{name:'ECDSA',namedCurve:'P-256'},false,['sign']);
++  const signature=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},key,new TextEncoder().encode(timestamp+'\n'+body));
++  const res=await fetch('https://xbvtbukcmysvfkwprjha.supabase.co/functions/v1/'+(collectorKey?'collect-analytics':'owner-matrix'),{
++    method:'POST',body,signal:AbortSignal.timeout(12000),headers:{'Content-Type':'application/json','x-qa-time':timestamp, ...(collectorKey?{authorization:'Bearer '+collectorKey,apikey:collectorKey}:{}),
++    'x-qa-signature':btoa(String.fromCharCode(...new Uint8Array(signature)))}});
++  if(!res.ok) throw new Error('Reporting service returned '+res.status);
++  const text=await res.text();return text?JSON.parse(text):null;
++}
+diff --git a/src/matrix.mjs b/src/matrix.mjs
+new file mode 100644
+index 0000000..13c9671
+--- /dev/null
++++ b/src/matrix.mjs
+@@ -0,0 +1,39 @@
++export function buildOwnerMatrix(leads, values, spend, funnel, traffic, overhead=null) {
++  const records=new Map(values.map(v=>[v.lead_id,v]));
++  const groups={source:new Map(),zip:new Map(),city:new Map(),agent:new Map(),campaign:new Map()};
++  function fresh(name){return {name,leads:0,contacted:0,quoted:0,sold:0,qualified:0,invalid:0,duplicate:0,unreviewed:0,revenueEntries:0,costEntries:0,revenue:0,cost:0,minutes:0,timed:0};}
++  const total=fresh('All customer leads');
++  function add(row,lead,v){
++    row.leads++; row.contacted+=Number(lead.contacted);row.quoted+=Number(lead.quoted);row.sold+=Number(lead.sold);
++    row[v?.quality || 'unreviewed']++;
++    if(v?.revenue!=null){row.revenue+=Number(v.revenue);row.revenueEntries++;}
++    if(v?.direct_cost!=null){row.cost+=Number(v.direct_cost);row.costEntries++;}
++    if(lead.firstContact!=null){row.minutes+=(lead.firstContact-lead.created_at)/60000;row.timed++;}
++  }
++  for(const lead of leads){
++    const v=records.get(lead.id);add(total,lead,v);
++    for(const [dim,map] of Object.entries(groups)){
++      const key=lead[dim]||'Unattributed';if(!map.has(key))map.set(key,fresh(key));add(map.get(key),lead,v);
++    }
++  }
++  const sum=(rows,key)=>rows.reduce((s,r)=>s+Number(r[key]||0),0);
++  const ad=spend.length?sum(spend,'spend'):null;
++  const ratio=(n,d)=>n!=null && d>0?n/d:null;
++  const gross=total.revenueEntries===total.leads?total.revenue:null;
++  const costs=total.costEntries===total.leads?total.cost:null;
++  const afterAds=gross!=null && ad!=null?gross-ad:null;
++  const contribution=afterAds!=null && costs!=null?afterAds-costs:null;
++  const normalize=s=>String(s||'').trim().toLowerCase();
++  for(const entry of spend){
++    const channel=normalize(entry.platform), campaign=normalize(entry.campaign_name);
++    const matched=leads.filter(lead=>{
++      const tags=JSON.parse(lead.attribution || '{}'), source=normalize(lead.source);
++      const paid=tags.google_click || /^(cpc|ppc|cpm|paid|paid[-_ ]?(social|search|media))$/i.test(tags.utm_medium || '');
++      return paid && normalize(lead.campaign)===campaign && (source===channel || channel==='meta' && ['facebook','instagram','meta'].includes(source));
++    });
++    entry.paidLeads=matched.length;entry.paidCpl=ratio(entry.spend,matched.length);
++  }
++  return {total,groups:Object.fromEntries(Object.entries(groups).map(([k,m])=>[k,[...m.values()].sort((a,b)=>b.leads-a.leads||a.name.localeCompare(b.name))])),
++    traffic,spend,funnel,ad,cpl:ratio(ad,total.leads),qualifiedCpl:ratio(ad,total.qualified),gross,costs,afterAds,
++    overhead,contribution,profit:contribution!=null && overhead!=null?contribution-overhead:null};
++}
+diff --git a/src/portal.html b/src/portal.html
+index 8e57fc5..5b44fe0 100644
+--- a/src/portal.html
++++ b/src/portal.html
+@@ -87,13 +87,23 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+ <div class="page-controls"><p class="message" id="listMessage" role="status">Loading requests…</p><div class="pager" id="pager" hidden><button type="button" id="previous">Previous</button><button type="button" id="next">Next</button></div></div>
+ </section>
+ <section id="reports" aria-labelledby="reports-title"><div class="heading" style="margin:28px 0 14px"><div><p class="eyebrow">Know what performs</p><h2 id="reports-title">Performance reports</h2></div><span class="sub">Selected period + data view · independent of inbox filters</span></div>
++<details class="panel" id="ownerMatrix" hidden>
++<summary><strong>Owner analytics matrix</strong></summary>
++<p class="sub">Customer leads by received date. Dates are inclusive, in Central time. Test leads are excluded.</p>
++<form class="toolbar" id="matrixRange"><label>From<input required type="date" id="matrixStart"></label><label>Through<input required type="date" id="matrixEnd"></label><button>Run report</button></form>
++<p class="message" id="matrixMessage" role="status"></p><div id="matrixOutput"></div>
++<details><summary>Record daily advertising expenses</summary>
++<p class="sub">Enter one daily total per platform and campaign. Re-entering the same combination replaces your manual total. Use this only for spend that has not been imported.</p>
++<form class="toolbar" id="matrixSpend"><label>Date<input name="date" type="date" required></label><label>Platform<input name="platform" required maxlength="80"></label><label>Campaign<input name="campaign" required maxlength="120"></label><label>Spend ($)<input name="spend" type="number" step=".01" min="0" required></label><label>Impressions<input name="impressions" type="number" min="0"></label><label>Clicks<input name="clicks" type="number" min="0"></label><button>Save spend</button><span role="status"></span></form></details>
++<details><summary>Record operating overhead</summary><p>Enter the total for one date and category. Saving it again replaces that amount. Enter zero to record a period with no overhead.</p><form class="toolbar" id="matrixOverhead"><label>Date<input type="date" name="date" required></label><label>Category<input name="category" maxlength="80" required></label><label>Amount ($)<input name="amount" type="number" step=".01" min="0" required></label><button>Save expense</button><span role="status"></span></form></details>
++</details>
+ <div class="reports-grid">
+ <section class="panel"><h3>Requests by platform / source</h3><p class="sub">Submitted requests, not page views. Older untagged requests remain Direct / unknown.</p><div class="report-scroll report-wrap"><table class="report"><thead><tr><th>Source</th><th>Leads</th><th>Quoted / sold</th><th>Sold</th><th>Conversion</th></tr></thead><tbody id="sourceReport"></tbody></table></div></section>
+ <section class="panel"><h3>By campaign</h3><p class="sub">Top 50 source / campaign combinations</p><div class="report-scroll report-wrap"><table class="report"><thead><tr><th>Campaign / source</th><th>Leads</th><th>Quoted / sold</th><th>Sold</th><th>Conversion</th></tr></thead><tbody id="campaignReport"></tbody></table></div></section>
+ <section class="panel"><h3>By coverage</h3><p class="sub">A multi-coverage request appears in each selected coverage</p><div class="report-scroll report-wrap"><table class="report"><thead><tr><th>Coverage</th><th>Leads</th><th>Quoted / sold</th><th>Sold</th><th>Conversion</th></tr></thead><tbody id="coverageReport"></tbody></table></div></section>
+ <section class="panel"><h3>By ZIP code</h3><p class="sub">Top 20 ZIP codes by lead volume</p><div class="report-scroll report-wrap"><table class="report"><thead><tr><th>ZIP</th><th>Leads</th><th>Quoted / sold</th><th>Sold</th><th>Conversion</th></tr></thead><tbody id="zipReport"></tbody></table></div></section>
+ <section class="panel"><h3>Notification health</h3><p class="sub">Email and text jobs for leads received in this period</p><div class="notification-summary"><div><strong id="jobsAccepted">–</strong><span>Provider accepted</span></div><div><strong id="jobsQueued">–</strong><span>Queued / retrying</span></div><div><strong id="jobsFailed">–</strong><span>Failed jobs</span></div></div><p class="message" style="margin-top:14px">Provider acceptance does not confirm inbox delivery. Open a lead to review or retry failed notifications.</p></section>
+-<section class="panel"><h3>Lead profile</h3><div class="age-list" id="profileReport"></div><p class="message" style="margin-top:18px">Advertising cost, revenue and ROI require spend and sales-value data; those amounts are not yet recorded.</p></section>
++<section class="panel"><h3>Lead profile</h3><div class="age-list" id="profileReport"></div><p class="message" style="margin-top:18px">Financial metrics use recorded costs and lead revenue in owner analytics.</p></section>
+ </div></section>
+ <details class="panel definitions"><summary>How these metrics are calculated</summary><ul><li>Dashboard metrics use your assigned leads received in the selected rolling period. Search, status and other inbox filters apply only to the lead table and its export.</li><li>Quoted or sold combines the current Quoted and Sold statuses. Sold conversion is currently Sold divided by all leads in the period. These are current outcomes, not a historical funnel or sales booked during the period.</li><li>First status update averages elapsed time from submission to the first recorded status change. It does not measure actual calls, replies or time to customer contact.</li><li>Open lead age is time since receipt. The attention queue flags New requests older than 24 hours and open requests with no recorded update for 7 days.</li><li>Customer leads excludes the established QA test sources qa-private-test and qa-email-test. Use Test submissions to inspect those requests.</li><li>Daily volume uses UTC calendar days. Other displayed dates use America/Chicago. Period comparison uses the immediately preceding window of equal length.</li></ul></details>
+ <p class="footer-note" id="datasetNote"></p>
+@@ -122,7 +132,10 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+       <label>Agent notes<textarea id="notes" maxlength="4000" placeholder="Add a follow-up note"></textarea></label>
+ </div>
+ <div class="edit-controls"><button type="submit" class="primary" id="saveLead">Save changes</button><p class="message" id="detailMessage" role="status"></p></div>
+-</form></div><div><section class="section-row"><h3>Request details &amp; attribution</h3><dl class="attribution" id="attribution"></dl></section>
++</form><details class="section-row" id="matrixLead" hidden><summary>Lead quality and financials</summary>
++<form id="matrixValue" class="toolbar"><label>Quality<select name="quality"><option value="">Unreviewed</option><option value="qualified">Qualified</option><option value="invalid">Invalid</option><option value="duplicate">Duplicate</option></select></label>
++<label>Lead revenue ($)<input type="number" name="revenue" step=".01" min="0"></label><label>Direct cost excluding ads ($)<input type="number" name="cost" step=".01" min="0"></label><button>Save assessment</button><span role="status"></span></form></details>
++</div><div><section class="section-row"><h3>Request details &amp; attribution</h3><dl class="attribution" id="attribution"></dl></section>
+ <section class="section-row"><h3>Notifications</h3><ul class="updates" id="notificationList"></ul><button type="button" class="small" id="retry" hidden>Retry failed notifications</button></section>
+ <section class="section-row"><h3>Activity</h3><ul class="updates" id="events"></ul></section></div></div>
+ </div>
+diff --git a/src/portal.js b/src/portal.js
+index 0721e0a..a228496 100644
+--- a/src/portal.js
++++ b/src/portal.js
+@@ -207,7 +207,7 @@ async function loadList({ focusLead, announce = true } = {}) {
+   const params = filters();
+   params.set('offset', page * pageSize);
+   try {
+-    const { agent, leads, counts, matches, offset, sources, delivery, analytics } = await api('/api/agent/leads?' + params);
++    const { matrixOwner, agent, leads, counts, matches, offset, sources, delivery, analytics } = await api('/api/agent/leads?' + params);
+     if (request !== listRequest) return;
+     if (!leads.length && matches && page) {
+       page = Math.ceil(matches / pageSize) - 1;
+@@ -216,6 +216,7 @@ async function loadList({ focusLead, announce = true } = {}) {
+     }
+     const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+     el('assignment').textContent = agent + ' · Assigned quote requests';
++    el('ownerMatrix').hidden = !matrixOwner;
+     renderAnalytics(counts, sources, analytics);
+     const offline = [];
+     if (!delivery.email) offline.push('Email delivery needs setup.');
+@@ -275,6 +276,7 @@ function historyRow(label, state, tag = 'li') {
+ }
+ 
+ function fillDetail({ lead, events, jobs, delivery }) {
++  loadAssessment(lead.id);
+   current = lead;
+   const name = lead.first_name + ' ' + lead.last_name;
+   el('detailName').textContent = name;
+@@ -442,3 +444,73 @@ el('signOut').addEventListener('click', async () => {
+     alert(error.message);
+   }
+ });
++
++const dollars = n => n == null ? '—' : n.toLocaleString('en-US',{style:'currency',currency:'USD'});
++const percent = (n,d) => d>0 && n!=null ? (100*n/d).toFixed(1)+'%' : '—';
++function matrixTable(title, columns, rows, note='') {
++  const section=node('section',null,'section-row'); section.append(node('h3',title));
++  if(note)section.append(node('p',note,'sub'));
++  const wrap=node('div',null,'report-scroll'),table=node('table',null,'report'),head=table.createTHead().insertRow();
++  for(const c of columns)head.append(node('th',c));
++  const body=table.createTBody();
++  for(const values of rows){const tr=body.insertRow();for(const v of values)tr.insertCell().textContent=v??'—';}
++  if(!rows.length){const cell=body.insertRow().insertCell();cell.colSpan=columns.length;cell.textContent='No records for this period.';}
++  wrap.append(table);section.append(wrap);return section;
++}
++function matrixRender(r) {
++  const t=r.total, reviewed=t.leads-t.unreviewed, sums=(key)=>r.funnel.reduce((s,x)=>s+Number(x[key]),0);
++  const views=sums('views');
++  const financiallyComplete=t.revenueEntries+'/'+t.leads+' with revenue; '+t.costEntries+'/'+t.leads+' with direct cost';
++  const section=matrixTable('Financial performance',['Measure','Value'],[
++    ['Recorded advertising expenses',dollars(r.ad)],['Blended cost per lead',dollars(r.cpl)],['Ad cost per qualified lead',dollars(r.qualifiedCpl)],
++    ['Lead revenue',dollars(r.gross)],['Revenue less advertising',dollars(r.afterAds)],['Recorded direct costs',dollars(r.costs)],
++    ['Contribution after ads and direct costs',dollars(r.contribution)],['Contribution margin',percent(r.contribution,r.gross)],
++    ['Recorded overhead',dollars(r.overhead)],['Profit before tax on recorded amounts',dollars(r.profit)],['Pre-tax margin',percent(r.profit,r.gross)],['Return on ad spend',r.ad>0 && r.gross!=null?(r.gross/r.ad).toFixed(2)+'×':'—'],['Financial records',financiallyComplete]
++  ],'Recorded period spend divided by customer leads. Revenue is referral revenue. Contribution excludes fixed overhead and taxes. Missing costs or revenue display as —.');
++  const panels=[section,matrixTable('Lead quality and outcomes',['Measure','Value'],[
++    ['Requests',t.leads],['Qualified / reviewed',t.qualified+' / '+reviewed],['Qualification rate among reviewed',percent(t.qualified,reviewed)],
++    ['Invalid / duplicate / unreviewed',[t.invalid,t.duplicate,t.unreviewed].join(' / ')],['Reached contact stage',percent(t.contacted,t.leads)],['Reached quote stage',percent(t.quoted,t.leads)],
++    ['Policy sale / requests',percent(t.sold,t.leads)],['Policy sale / quoted',percent(t.sold,t.quoted)],['Average minutes to first recorded contact stage',t.timed?(t.minutes/t.timed).toFixed(1):'—']
++  ],'Quoted and sold count toward contact. Recorded outcomes include prior statuses for the lead cohort.'),
++  matrixTable('Website funnel',['Stage','Page visits','% of measured visits'],[['Page view','views'],['Started form','starts'],['Completed coverage','coverage'],['Completed insurance','insurance'],['Attempted submission','attempts'],['Received confirmation','confirmations'],['Had submission error','errors']].map(([label,key])=>[label,sums(key),percent(sums(key),views)]),'Counts distinct opted-in page visits by stage. An error can occur on a visit that later succeeds.'),
++  matrixTable('Traffic sources',['Platform','Homepage views'],r.traffic.map(row=>[row.platform,row.views])),
++  matrixTable('Funnel by source and device',['Source','Device','Visits','Starts','Confirmed','Conversion'],r.funnel.map(x=>[x.source,x.device,x.views,x.starts,x.confirmations,percent(x.confirmations,x.views)])),
++  matrixTable('Advertising by campaign',['Platform','Campaign','Spend','Impressions','Clicks','CTR','CPC','CPM','Matched paid leads','Paid CPL'],r.spend.map(x=>[x.platform,x.campaign_name,dollars(x.spend),x.impressions,x.clicks,percent(x.clicks,x.impressions),dollars(x.clicks>0?x.spend/x.clicks:null),dollars(x.impressions>0?1000*x.spend/x.impressions:null),x.paidLeads,dollars(x.paidCpl)]),'Paid CPL uses leads with matching platform, campaign and paid attribution.')];
++  for(const [dim,title] of Object.entries({source:'Lead source',campaign:'Campaign',city:'City',zip:'ZIP code',agent:'Assigned agent'})){
++    panels.push(matrixTable(title+' performance',[title,'Leads','Qualified','Contact %','Quote %','Sold','Sales %','Recorded revenue'],
++     r.groups[dim].map(x=>[x.name,x.leads,x.qualified,percent(x.contacted,x.leads),percent(x.quoted,x.leads),x.sold,percent(x.sold,x.leads),dollars(x.revenueEntries===x.leads?x.revenue:null)])));
++  }
++  el('matrixOutput').replaceChildren(...panels);
++}
++let matrixSequence=0;
++async function refreshMatrix(){
++  const sequence=++matrixSequence;
++  el('matrixOutput').replaceChildren();el('matrixMessage').textContent='Loading report…';
++  try{const data=await api('/api/agent/matrix?'+new URLSearchParams({start:el('matrixStart').value,end:el('matrixEnd').value}));
++    if(sequence===matrixSequence){matrixRender(data);el('matrixMessage').textContent='';}
++  }catch(e){if(sequence===matrixSequence)el('matrixMessage').textContent=e.message;}
++}
++const centralToday=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Chicago',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
++el('matrixEnd').value=centralToday;el('matrixStart').value=new Date(Date.parse(centralToday)-29*86400000).toISOString().slice(0,10);
++el('matrixRange').onsubmit=e=>{e.preventDefault();refreshMatrix();};
++el('ownerMatrix').ontoggle=()=>{if(el('ownerMatrix').open)refreshMatrix();};
++let assessmentLead,assessmentSeq=0;
++async function loadAssessment(id){
++  const box=el('matrixLead'),form=el('matrixValue');assessmentLead=id;const seq=++assessmentSeq;
++  box.hidden=el('ownerMatrix').hidden;box.open=false;form.reset();form.querySelector('button').disabled=true;
++  form.querySelector('span').textContent='';if(box.hidden)return;
++  try{const data=await api('/api/agent/matrix?lead='+encodeURIComponent(id));if(seq!==assessmentSeq)return;
++    form.elements.quality.value=data.quality??'';form.elements.revenue.value=data.revenue??'';form.elements.cost.value=data.direct_cost??'';form.querySelector('button').disabled=false;
++  }catch(e){if(seq===assessmentSeq)form.querySelector('span').textContent=e.message;}
++}
++for(const [key,kind] of [['matrixSpend','spend'],['matrixOverhead','overhead'],['matrixValue','value']]){
++  const form=el(key);form.onsubmit=async e=>{
++    e.preventDefault();const button=form.querySelector('button'),status=form.querySelector('span');if(button.disabled)return;
++    const fields=Object.fromEntries(new FormData(form));
++    for(const name of ['amount','spend','impressions','clicks','revenue','cost'])if(name in fields)fields[name]=fields[name]===''?null:Number(fields[name]);
++    if(kind==='value'){fields.id=assessmentLead;fields.quality||=null;}
++    button.disabled=true;status.textContent='Saving…';
++    try{await api('/api/agent/matrix',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind,...fields})});status.textContent='Saved.';if(el('ownerMatrix').open)refreshMatrix();}
++    catch(err){status.textContent=err.message;}finally{button.disabled=false;}
++  };
++}
+diff --git a/src/privacy.html b/src/privacy.html
+index f9f6044..b9c3565 100644
+--- a/src/privacy.html
++++ b/src/privacy.html
+@@ -5,7 +5,7 @@
+ <h2>Who receives information</h2><p>QuoteAuthority selects the participating licensed insurance agency or professional that receives your request. Currently, we route requests to one agency. The recipient uses your request details and contact information to respond about the coverage you requested. We also use service providers for hosting, storage, email and text delivery, website analytics, and anti-spam protection. We may disclose information when required by law or to protect the security and rights of our customers and service.</p>
+ <h2>Text messaging and consent</h2><p>Providing your phone number and submitting a request does not enroll you in automated text messages. Text confirmations, status updates, and related service follow-up require the separate, optional SMS checkbox. We record your choice with the submission time and disclosure version. Consent is not required to submit a request or purchase insurance or services. Reply STOP to opt out or HELP for help. Message frequency varies; message and data rates may apply. We do not sell or share mobile messaging opt-in information or consent with third parties or affiliates for their own marketing or promotional purposes. Messaging service providers receive the information needed to deliver the messages you authorize and process opt-out requests.</p>
+ <h2>Cookies, local storage, and attribution</h2><p>Customers can submit a request without creating an account. The agent portal requires sign-in. The form uses browser session storage to help prevent duplicate requests if a submission is retried. We collect campaign parameters in page URLs to understand where requests originate. Hosting and anti-spam providers may process device, browser, network, or other technical information needed to operate and secure the site. We do not currently use advertising pixels on this website. If we add them or materially change how we use information, we will update this notice and obtain any consent required by applicable law.</p>
+-<h2>Website analytics</h2><p>Our internal dashboard also counts homepage views by referring platform in hourly totals. This counter stores only the platform, hour, and count; it does not store visitor identifiers, contact details, full URLs, or IP addresses. It honors the same analytics opt-out, Global Privacy Control, and Do Not Track choices described below.</p><p>We use Google Analytics to measure visits, page views, referral sources, campaign performance, and completed quote requests on our public website. Google Analytics uses cookies and processes technical information, including browser and device information and approximate location. We do not send the names, email addresses, phone numbers, ZIP codes, insurance selections, or receipt identifiers entered on our quote form to Google Analytics. We do not install Analytics on the agent portal or its sign-in pages. Advertising personalization and Google signals are disabled in our website tracking configuration.</p><p>We honor browser Global Privacy Control and Do Not Track signals by not loading Analytics. You may also disable Analytics for this browser below. This choice does not affect your ability to submit a quote request. See <a href="https://policies.google.com/technologies/partner-sites" rel="noopener noreferrer">how Google uses information from sites that use its services</a>.</p><p><button id="analyticsChoice" type="button">Disable analytics in this browser</button></p><p id="analyticsChoiceStatus" role="status"></p><noscript>Analytics does not run when JavaScript is disabled.</noscript>
++<h2>Website analytics</h2><p>Our internal dashboard also counts homepage views by referring platform in hourly totals. This counter stores only the platform, hour, and count; it does not store visitor identifiers, contact details, full URLs, or IP addresses. It honors the same analytics opt-out, Global Privacy Control, and Do Not Track choices described below.</p><p>We use Google Analytics to measure visits, page views, referral sources, campaign performance, and completed quote requests on our public website. Google Analytics uses cookies and processes technical information, including browser and device information and approximate location. We do not send the names, email addresses, phone numbers, ZIP codes, insurance selections, or receipt identifiers entered on our quote form to Google Analytics. We do not install Analytics on the agent portal or its sign-in pages. Advertising personalization and Google signals are disabled in our website tracking configuration.</p><p>We honor browser Global Privacy Control and Do Not Track signals by not loading Analytics. You may also disable Analytics for this browser below. This choice does not affect your ability to submit a quote request. See <a href="https://policies.google.com/technologies/partner-sites" rel="noopener noreferrer">how Google uses information from sites that use its services</a>.</p><p>Optional form analytics counts the steps completed during one page visit, source, and device category. It excludes contact and quote details. Event records expire after 90 days.</p><p><label><input type="checkbox" id="funnelPreference"> Allow optional form analytics in this browser</label></p><p><button id="analyticsChoice" type="button">Disable analytics in this browser</button></p><p id="analyticsChoiceStatus" role="status"></p><noscript>Analytics does not run when JavaScript is disabled.</noscript>
+ <h2>Retention and security</h2><p>We use reasonable safeguards intended to protect request information and limit access to authorized personnel and service providers. We retain information for as long as reasonably necessary to process requests, document consent, prevent abuse, resolve disputes, and comply with applicable obligations. Retention periods may vary by record type. You may request deletion, subject to legal and operational exceptions. No online service can guarantee absolute security.</p>
+ <h2>Your choices and requests</h2><p>You may contact us to ask about the personal information we hold or request correction or deletion, subject to applicable law and legitimate recordkeeping needs. To stop service-related email messages, contact us; certain transactional messages may still be needed to complete an active request.</p>
+ <h2>Children</h2><p>This service is not intended for children under 18, and we do not knowingly solicit insurance requests from children.</p>
+diff --git a/src/public-form.js b/src/public-form.js
+index 142830d..5bcd47f 100644
+--- a/src/public-form.js
++++ b/src/public-form.js
+@@ -1,5 +1,5 @@
+ // Public intake is dormant until BOTH the hosting audience and this flag are approved.
+-const PUBLIC_ASSETS = new Set(['/', '/privacy', '/terms', '/funnel.js', '/request.js', '/verification.js', '/platform.js', '/analytics.js']);
++const PUBLIC_ASSETS = new Set(['/', '/privacy', '/terms', '/funnel.js', '/request.js', '/verification.js', '/platform.js', '/analytics.js','/collector.mjs','/attribution.mjs']);
+ const TURNSTILE_ACTION = 'quote_request';
+ const TURNSTILE_ENDPOINT = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+ function publicFormConfig(env, url) {
+diff --git a/src/validate-event.mjs b/src/validate-event.mjs
+new file mode 100644
+index 0000000..92aa697
+--- /dev/null
++++ b/src/validate-event.mjs
+@@ -0,0 +1,18 @@
++// Pure validation for the proposed analytics ingestion endpoint.
++// Authentication/rate limiting and database insertion must be handled separately.
++const events=new Set(['page_view','form_start','step_complete','submit_attempt','submit_error','lead']);
++const sources=new Set(['facebook','instagram','meta','google','bing','tiktok','youtube','email','referral','direct','unknown','other']);
++const media=new Set(['paid','organic','referral','email','direct','unknown','other']);
++const devices=new Set(['mobile','desktop','tablet','unknown']);
++const keys=new Set(['event_id','visit_id','event_name','step','source','medium','device']);
++const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
++export function validateEvent(value){
++ if(!value||typeof value!=='object'||Array.isArray(value))return null;
++ if(Object.keys(value).length!==keys.size||Object.keys(value).some(k=>!keys.has(k)))return null;
++ const {event_id,visit_id,event_name,step,source,medium,device}=value;
++ if(typeof event_id!=='string'||typeof visit_id!=='string'||!uuid.test(event_id)||!uuid.test(visit_id))return null;
++ if(!events.has(event_name)||!sources.has(source)||!media.has(medium)||!devices.has(device))return null;
++ if(event_name==='step_complete'?![1,2,3].includes(step):step!==null)return null;
++ return {event_id,visit_id,event_name,step,source,medium,device};
++}
++// Browser-reported lead events are funnel signals only, not authoritative lead counts.
+diff --git a/src/worker.js b/src/worker.js
+index fdc8ae0..2b1aab6 100644
+--- a/src/worker.js
++++ b/src/worker.js
+@@ -346,7 +346,7 @@ async function listLeads(url, env, ctx, agent) {
+         WHERE hour >= ? GROUP BY platform ORDER BY total DESC, platform`)
+         .bind(Math.floor(since / 3600000) * 3600000).all()).results : null;
+   wakeNotifications(env, ctx, { agentId: agent.id });
+-  return json({ agent: agent.display_name, leads: leads.results.map(displayLead),
++  return json({ matrixOwner: agent.id === 'primary', agent: agent.display_name, leads: leads.results.map(displayLead),
+     counts: Object.fromEntries(counts.results.map(row => [row.status, row.count])),
+     matches: matches.results[0].count, offset, sources: sources.results, delivery: deliveryConfig(env),
+     analytics: { traffic, summary: summary.results[0], campaigns: campaigns.results, coverages: coverages.results,
+@@ -626,7 +626,7 @@ async function appFetch(request, env, ctx, cookies) {
+       }
+       const { method } = request;
+       const intake = publicFormConfig(env, url);
+-      const publicRoute = intake.enabled && (PUBLIC_ASSETS.has(path) || path === '/api/config' || path === '/api/leads' || path === '/api/traffic');
++      const publicRoute = intake.enabled && (PUBLIC_ASSETS.has(path) || path === '/api/config' || path === '/api/leads' || path === '/api/traffic' || path === '/api/form-event');
+       if (!actor.email && !publicRoute) {
+         if (intake.enabled && path === '/agent' && (method === 'GET' || method === 'HEAD')) {
+           return new Response(method === 'HEAD' ? null : assets['/agent-signin'].body,
+@@ -661,6 +661,14 @@ async function appFetch(request, env, ctx, cookies) {
+       if (method === 'POST' || method === 'PATCH') {
+         if (request.headers.get('origin') !== url.origin) throw new RequestError(403, 'Open the form or portal directly to continue.');
+       }
++      if (method === 'POST' && path === '/api/form-event') {
++        if(!intake.enabled || request.headers.get('x-qa-consent') !== 'yes') return json({counted:false},403);
++        if(request.headers.get('DNT')==='1' || request.headers.get('Sec-GPC')==='1' || /bot|crawler|spider|headless/i.test(request.headers.get('user-agent')||''))return json({counted:false});
++        const event=await readJson(request);
++        if(!validateEvent(event))throw new RequestError(422,'Invalid form event.');
++        await matrixTransport(env.ANALYTICS_REPORT_KEY,JSON.stringify(event),env.ANALYTICS_GATEWAY_KEY);
++        return new Response(null,{status:204});
++      }
+       if (method === 'POST' && path === '/api/traffic') {
+         if (!intake.enabled) return json({ error: 'Not available' }, 404);
+         if (request.headers.get('DNT') === '1' || request.headers.get('Sec-GPC') === '1'
+@@ -675,6 +683,7 @@ async function appFetch(request, env, ctx, cookies) {
+         return json({ counted: true });
+       }
+       if (method === 'POST' && path === '/api/leads') return await submitLead(request, env, ctx, actor, intake.enabled);
++      if (path === '/api/agent/matrix') return await ownerMatrix(request,url,env,actor);
+       if (path === '/api/agent/leads' && method === 'GET') {
+         return await listLeads(url, env, ctx, await agentFor(env, actor));
+       }
