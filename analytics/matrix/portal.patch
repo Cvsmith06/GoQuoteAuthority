@@ -615,7 +615,7 @@ index 0000000..a204722
 +    overhead,contribution,profit:contribution!=null && overhead!=null?contribution-overhead:null};
 +}
 diff --git a/src/portal.html b/src/portal.html
-index 8e57fc5..9c64b3b 100644
+index 8e57fc5..edd453e 100644
 --- a/src/portal.html
 +++ b/src/portal.html
 @@ -15,14 +15,15 @@
@@ -637,19 +637,23 @@ index 8e57fc5..9c64b3b 100644
  .status-select option { background-color: white; color: var(--ink); }
  .status {
    display: inline-block;
-@@ -87,13 +88,23 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+@@ -87,13 +88,27 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
  <div class="page-controls"><p class="message" id="listMessage" role="status">Loading requests…</p><div class="pager" id="pager" hidden><button type="button" id="previous">Previous</button><button type="button" id="next">Next</button></div></div>
  </section>
  <section id="reports" aria-labelledby="reports-title"><div class="heading" style="margin:28px 0 14px"><div><p class="eyebrow">Know what performs</p><h2 id="reports-title">Performance reports</h2></div><span class="sub">Selected period + data view · independent of inbox filters</span></div>
 +<details class="panel" id="ownerMatrix" hidden>
-+<summary><strong>Owner analytics matrix</strong></summary>
++<summary><strong>Owner analytics &amp; finances</strong></summary>
 +<p class="sub">Customer leads by received date. Dates are inclusive, in Central time. Test leads are excluded.</p>
 +<form class="toolbar" id="matrixRange"><label>From<input required type="date" id="matrixStart"></label><label>Through<input required type="date" id="matrixEnd"></label><button>Run report</button></form>
-+<p class="message" id="matrixMessage" role="status"></p><div id="matrixOutput"></div>
-+<details><summary>Record daily advertising expenses</summary>
-+<p class="sub">Enter one daily total per platform and campaign. Re-entering the same combination replaces your manual total. Use this only for spend that has not been imported.</p>
-+<form class="toolbar" id="matrixSpend"><label>Date<input name="date" type="date" required></label><label>Platform<input name="platform" required maxlength="80"></label><label>Campaign<input name="campaign" required maxlength="120"></label><label>Spend ($)<input name="spend" type="number" step=".01" min="0" required></label><label>Impressions<input name="impressions" type="number" min="0"></label><label>Clicks<input name="clicks" type="number" min="0"></label><button>Save spend</button><span role="status"></span></form></details>
-+<details><summary>Record operating overhead</summary><p>Enter the total for one date and category. Saving it again replaces that amount. Enter zero to record a period with no overhead.</p><form class="toolbar" id="matrixOverhead"><label>Date<input type="date" name="date" required></label><label>Category<input name="category" maxlength="80" required></label><label>Amount ($)<input name="amount" type="number" step=".01" min="0" required></label><button>Save expense</button><span role="status"></span></form></details>
++<section class="section-row" aria-labelledby="financial-entry-title"><h3 id="financial-entry-title">Record revenue and expenses</h3>
++<p>Record actual amounts in US dollars. Leave unknown amounts blank; enter 0 only when you know there was no revenue or cost.</p>
++<p><strong>Lead revenue:</strong> Open a lead, then expand <strong>Lead quality and financials</strong> to enter what an agency paid for that lead. Marking a policy Sold does not record revenue.</p>
++<details open><summary>Record daily advertising expenses</summary>
++<p class="sub">Enter one daily total per platform and campaign. Re-entering the same combination replaces your manual total. Use the campaign name from your ads. For Meta, enter the combined Facebook and Instagram total once. Impressions and clicks are optional. Use this only for spend that has not been imported.</p>
++<form class="toolbar" id="matrixSpend"><label>Date<input name="date" type="date" required></label><label>Platform<select name="platform" required><option value="">Choose platform</option><option value="Meta">Meta (Facebook / Instagram)</option><option>Google</option><option>Bing</option><option>TikTok</option><option>YouTube</option><option>Pinterest</option><option>LinkedIn</option><option>Email</option><option>Other</option></select></label><label>Campaign<input name="campaign" required maxlength="120" placeholder="Exact campaign name"></label><label>Spend ($)<input name="spend" type="number" step=".01" min="0" required></label><label>Impressions<input name="impressions" type="number" min="0"></label><label>Clicks<input name="clicks" type="number" min="0"></label><button>Save spend</button><span role="status"></span></form></details>
++<details><summary>Record operating overhead</summary><p>Enter the total for one date and category. Saving it again replaces that amount. Record costs on the date charged. Add multiple charges in the same category and date into one daily total. Keep advertising and per-lead direct costs out of this section to avoid counting them twice.</p><form class="toolbar" id="matrixOverhead"><label>Date<input type="date" name="date" required></label><label>Category<input name="category" maxlength="80" list="expenseCategories" placeholder="Choose or type a category" required></label><datalist id="expenseCategories"><option value="Email / Resend"><option value="SMS / Twilio"><option value="Hosting"><option value="Database / Supabase"><option value="Domain"><option value="Software"><option value="Other"></datalist><label>Amount ($)<input name="amount" type="number" step=".01" min="0" required></label><button>Save expense</button><span role="status"></span></form></details>
++<div class="section-row"><h3>Meta advertising connection</h3><p><strong>Not connected.</strong> Manual Meta spending is available above. Automatic imports need a Meta ad account and authorized reporting access. A Facebook page alone is not enough.</p><p>Once connected, imports should supply daily campaign spending, impressions, and clicks. No automatic import is running yet.</p></div>
++</section><p class="message" id="matrixMessage" role="status"></p><div id="matrixOutput"></div>
 +</details>
  <div class="reports-grid">
  <section class="panel"><h3>Requests by platform / source</h3><p class="sub">Submitted requests, not page views. Older untagged requests remain Direct / unknown.</p><div class="report-scroll report-wrap"><table class="report"><thead><tr><th>Source</th><th>Leads</th><th>Quoted / sold</th><th>Sold</th><th>Conversion</th></tr></thead><tbody id="sourceReport"></tbody></table></div></section>
@@ -662,20 +666,20 @@ index 8e57fc5..9c64b3b 100644
  </div></section>
  <details class="panel definitions"><summary>How these metrics are calculated</summary><ul><li>Dashboard metrics use your assigned leads received in the selected rolling period. Search, status and other inbox filters apply only to the lead table and its export.</li><li>Quoted or sold combines the current Quoted and Sold statuses. Sold conversion is currently Sold divided by all leads in the period. These are current outcomes, not a historical funnel or sales booked during the period.</li><li>First status update averages elapsed time from submission to the first recorded status change. It does not measure actual calls, replies or time to customer contact.</li><li>Open lead age is time since receipt. The attention queue flags New requests older than 24 hours and open requests with no recorded update for 7 days.</li><li>Customer leads excludes the established QA test sources qa-private-test and qa-email-test. Use Test submissions to inspect those requests.</li><li>Daily volume uses UTC calendar days. Other displayed dates use America/Chicago. Period comparison uses the immediately preceding window of equal length.</li></ul></details>
  <p class="footer-note" id="datasetNote"></p>
-@@ -122,7 +133,10 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+@@ -122,7 +137,10 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
        <label>Agent notes<textarea id="notes" maxlength="4000" placeholder="Add a follow-up note"></textarea></label>
  </div>
  <div class="edit-controls"><button type="submit" class="primary" id="saveLead">Save changes</button><p class="message" id="detailMessage" role="status"></p></div>
 -</form></div><div><section class="section-row"><h3>Request details &amp; attribution</h3><dl class="attribution" id="attribution"></dl></section>
 +</form><details class="section-row" id="matrixLead" hidden><summary>Lead quality and financials</summary>
-+<form id="matrixValue" class="toolbar"><label>Quality<select name="quality"><option value="">Unreviewed</option><option value="qualified">Qualified</option><option value="invalid">Invalid</option><option value="duplicate">Duplicate</option></select></label>
-+<label>Lead revenue ($)<input type="number" name="revenue" step=".01" min="0"></label><label>Direct cost excluding ads ($)<input type="number" name="cost" step=".01" min="0"></label><button>Save assessment</button><span role="status"></span></form></details>
++<p class="sub">Enter the amount paid to QuoteAuthority for this lead, not the policy premium. Direct cost covers only this lead, excluding advertising and overhead. Enter 0 for a confirmed zero; leave unknown amounts blank.</p><form id="matrixValue" class="toolbar"><label>Quality<select name="quality"><option value="">Unreviewed</option><option value="qualified">Qualified</option><option value="invalid">Invalid</option><option value="duplicate">Duplicate</option></select></label>
++<label>Lead revenue ($)<input type="number" name="revenue" step=".01" min="0"></label><label>Direct cost excluding ads ($)<input type="number" name="cost" step=".01" min="0"></label><button>Save lead financials</button><span role="status"></span></form></details>
 +</div><div><section class="section-row"><h3>Request details &amp; attribution</h3><dl class="attribution" id="attribution"></dl></section>
  <section class="section-row"><h3>Notifications</h3><ul class="updates" id="notificationList"></ul><button type="button" class="small" id="retry" hidden>Retry failed notifications</button></section>
  <section class="section-row"><h3>Activity</h3><ul class="updates" id="events"></ul></section></div></div>
  </div>
 diff --git a/src/portal.js b/src/portal.js
-index 0721e0a..70f7365 100644
+index 0721e0a..e7649f5 100644
 --- a/src/portal.js
 +++ b/src/portal.js
 @@ -6,8 +6,8 @@ const zone = new Intl.DateTimeFormat('en-US', {
@@ -782,7 +786,7 @@ index 0721e0a..70f7365 100644
    current = lead;
    const name = lead.first_name + ' ' + lead.last_name;
    el('detailName').textContent = name;
-@@ -442,3 +479,73 @@ el('signOut').addEventListener('click', async () => {
+@@ -442,3 +479,74 @@ el('signOut').addEventListener('click', async () => {
      alert(error.message);
    }
  });
@@ -833,6 +837,7 @@ index 0721e0a..70f7365 100644
 +  }catch(e){if(sequence===matrixSequence)el('matrixMessage').textContent=e.message;}
 +}
 +const centralToday=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Chicago',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
++for(const id of ['matrixSpend','matrixOverhead'])el(id).elements.date.value=centralToday;
 +el('matrixEnd').value=centralToday;el('matrixStart').value=new Date(Date.parse(centralToday)-29*86400000).toISOString().slice(0,10);
 +el('matrixRange').onsubmit=e=>{e.preventDefault();refreshMatrix();};
 +el('ownerMatrix').ontoggle=()=>{if(el('ownerMatrix').open)refreshMatrix();};
@@ -852,7 +857,7 @@ index 0721e0a..70f7365 100644
 +    for(const name of ['amount','spend','impressions','clicks','revenue','cost'])if(name in fields)fields[name]=fields[name]===''?null:Number(fields[name]);
 +    if(kind==='value'){fields.id=assessmentLead;fields.quality||=null;}
 +    button.disabled=true;status.textContent='Saving…';
-+    try{await api('/api/agent/matrix',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind,...fields})});status.textContent='Saved.';if(el('ownerMatrix').open)refreshMatrix();}
++    try{await api('/api/agent/matrix',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind,...fields})});status.textContent=kind==='value'?'Lead financials saved.':kind==='spend'?'Daily advertising total saved.':'Daily expense total saved.';if(el('ownerMatrix').open)refreshMatrix();}
 +    catch(err){status.textContent=err.message;}finally{button.disabled=false;}
 +  };
 +}
