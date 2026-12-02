@@ -22,6 +22,76 @@ index bb555a2..420c2ee 100644
  await writeFile(new URL('dist/server/index.js', root), 'const assets = ' + JSON.stringify(assets) + ';\n'
 -  + 'const emailLogoBase64 = ' + JSON.stringify(emailLogoBase64) + ';\n' + emailSource + '\n' + publicFormSource + '\n' + portalAuthSource + '\n' + zipSource + '\n' + smsSource + '\n' + platformSourceCode + '\n' + source);
 +  + 'const emailLogoBase64 = ' + JSON.stringify(emailLogoBase64) + ';\n' + emailSource + '\n' + matrixCode + '\n' + publicFormSource + '\n' + portalAuthSource + '\n' + zipSource + '\n' + smsSource + '\n' + platformSourceCode + '\n' + source);
+diff --git a/scripts/funnel-tracking.test.mjs b/scripts/funnel-tracking.test.mjs
+new file mode 100644
+index 0000000..c30e89c
+--- /dev/null
++++ b/scripts/funnel-tracking.test.mjs
+@@ -0,0 +1,64 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createFormAnalytics } from '../src/collector.mjs';
++import { startAnalytics } from '../src/analytics.js';
++
++function fixture() {
++  const stored = new Map(), sent = [], form = new EventTarget(), win = new EventTarget();
++  const preference = { checked: false, disabled: false };
++  Object.assign(win, {
++    location: new URL('https://goquoteauthority.com/?utm_source=facebook&utm_medium=paid_social&email=private@example.com'),
++    localStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value) },
++    crypto, navigator: {}, matchMedia: () => ({ matches: false }),
++    document: { referrer: '', getElementById: id => id === 'funnelPreference' ? preference : null,
++      createElement: () => ({}), head: { append() {} } },
++    fetch: async (url, options) => { if (url.endsWith('/api/form-event')) sent.push(JSON.parse(options.body)); },
++  });
++  const signal = createFormAnalytics(form, win);
++  function choose(value) {
++    stored.set('qa-funnel-opt-in', value);
++    win.dispatchEvent(new Event('qa:funnel-preference'));
++  }
++  return { win, form, stored, sent, signal, choose, preference };
++}
++
++test('visible homepage choice starts the current visit and tracks form stages once per visit', () => {
++  const f = fixture();
++  startAnalytics(f.win, f.win.document);
++  f.form.dispatchEvent(new Event('input'));
++  assert.equal(f.sent.length, 0);
++  f.preference.checked = true;
++  f.preference.onchange();
++  f.form.dispatchEvent(new Event('input'));
++  f.form.dispatchEvent(new Event('change'));
++  f.signal('step_complete', 1); f.signal('step_complete', 2);
++  f.signal('submit_attempt'); f.signal('lead');
++  assert.deepEqual(f.sent.map(e => e.event_name), ['page_view', 'form_start', 'step_complete', 'step_complete', 'submit_attempt', 'lead']);
++  assert.equal(new Set(f.sent.map(e => e.visit_id)).size, 1);
++  assert.equal(new Set(f.sent.map(e => e.event_id)).size, 6);
++  assert(!JSON.stringify(f.sent).includes('private@example.com'));
++  f.preference.checked = false;
++  f.preference.onchange();
++  f.signal('submit_error'); f.form.dispatchEvent(new Event('input'));
++  assert.equal(f.sent.length, 6);
++});
++
++test('privacy signals and declined choices prevent funnel events, including after storage changes', () => {
++  for (const preference of ['declined', 'dnt', 'gpc', 'disabled']) {
++    const f = fixture();
++    if (preference === 'dnt') f.win.navigator.doNotTrack = '1';
++    if (preference === 'gpc') f.win.navigator.globalPrivacyControl = true;
++    if (preference === 'disabled') f.stored.set('qa-analytics-disabled', 'true');
++    f.choose(preference === 'declined' ? 'no' : 'yes');
++    f.form.dispatchEvent(new Event('input')); f.signal('step_complete', 1);
++    assert.equal(f.sent.length, 0, preference);
++  }
++  const f = fixture(); f.choose('yes');
++  f.stored.set('qa-funnel-opt-in', 'no'); f.win.dispatchEvent(new Event('storage'));
++  f.signal('submit_attempt'); assert.equal(f.sent.length, 1);
++});
++
++test('autofilled progression records a start even without an input event', () => {
++  const f = fixture(); f.choose('yes'); f.signal('step_complete', 1);
++  assert.deepEqual(f.sent.map(e => e.event_name), ['page_view', 'form_start', 'step_complete']);
++});
 diff --git a/scripts/matrix.test.mjs b/scripts/matrix.test.mjs
 new file mode 100644
 index 0000000..fa3c098
@@ -85,18 +155,22 @@ index 0000000..fa3c098
 +  }finally{global.fetch=original;env.DB.close();}
 +});
 diff --git a/src/analytics.js b/src/analytics.js
-index 771c56f..98bd384 100644
+index 771c56f..dc87b61 100644
 --- a/src/analytics.js
 +++ b/src/analytics.js
-@@ -38,12 +38,19 @@ export function startAnalytics(win = window, doc = document) {
+@@ -38,12 +38,23 @@ export function startAnalytics(win = window, doc = document) {
    win['ga-disable-' + MEASUREMENT_ID] = disabled;
    const choice = doc.getElementById('analyticsChoice');
    const status = doc.getElementById('analyticsChoiceStatus');
 +  const pref=doc.getElementById('funnelPreference');
-+  if(pref && win.location.pathname==='/privacy'){
++  if(pref){
 +    try{pref.checked=!disabled && win.localStorage.getItem('qa-funnel-opt-in')==='yes';}catch{}
 +    pref.disabled=disabled;
-+    pref.onchange=()=>{try{win.localStorage.setItem('qa-funnel-opt-in',pref.checked?'yes':'no');}catch{pref.checked=false;}};
++    pref.onchange=()=>{
++      try { win.localStorage.setItem('qa-funnel-opt-in',pref.checked?'yes':'no'); }
++      catch { pref.checked=false; }
++      win.dispatchEvent?.(new Event('qa:funnel-preference'));
++    };
 +  }
    if (choice) {
      choice.textContent = disabled ? 'Analytics disabled in this browser' : 'Disable analytics in this browser';
@@ -140,58 +214,119 @@ index 0000000..7c6658e
 +}
 diff --git a/src/collector.mjs b/src/collector.mjs
 new file mode 100644
-index 0000000..a5ea64b
+index 0000000..ea93a9a
 --- /dev/null
 +++ b/src/collector.mjs
-@@ -0,0 +1,24 @@
-+import {classifyTraffic} from './attribution.mjs';
-+// Collection is opt-in and disabled until a reviewed endpoint is supplied.
-+// Visit identifiers are page-scoped; no persistent cookies or cross-site IDs.
-+export function installCollector({endpoint,consent=false}={}) {
-+ if(!consent || !endpoint || !globalThis.crypto?.randomUUID) return ()=>{};
-+ const url=new URL(endpoint,location.origin);
-+ if(url.protocol!=='https:' || url.origin!==location.origin) throw new Error('Use an approved same-origin HTTPS collector');
-+ const visit_id=crypto.randomUUID();
-+ const attribution=classifyTraffic({search:location.search,referrer:document.referrer});
-+ const device=matchMedia('(max-width: 767px)').matches?'mobile':'desktop';
-+ const allowed=new Set(['page_view','form_start','step_complete','submit_attempt','submit_error','lead']);
-+ const send=({event,step})=>{
-+  if(!allowed.has(event))return;
-+  try{if(localStorage.getItem('qa-funnel-opt-in')!=='yes'||localStorage.getItem('qa-analytics-disabled')==='true'||navigator.globalPrivacyControl||navigator.doNotTrack==='1')return;}catch{return;}
-+  if(event==='step_complete'&&![1,2,3].includes(step))return;
-+  // Lead counts must be reconciled with server-confirmed submissions.
-+  const payload={event_id:crypto.randomUUID(),visit_id,event_name:event,step:event==='step_complete'?step:null,...attribution,device};
-+  fetch(url.href,{method:'POST',headers:{'Content-Type':'application/json','x-qa-consent':'yes'},body:JSON.stringify(payload),keepalive:true,credentials:'omit'}).catch(()=>{});
-+ };
-+ const listener=e=>send(e.detail||{});
-+ window.addEventListener('qa:analytics',listener);
-+ send({event:'page_view'});
-+ return ()=>window.removeEventListener('qa:analytics',listener);
+@@ -0,0 +1,68 @@
++import { classifyTraffic } from './attribution.mjs';
++
++// Visit identifiers last only for this page. Events contain no form answers.
++export function installCollector({ endpoint, consent = false, win = window } = {}) {
++  if (!consent || !endpoint || !win.crypto?.randomUUID) return () => {};
++  const url = new URL(endpoint, win.location.origin);
++  if (url.protocol !== 'https:' || url.origin !== win.location.origin) {
++    throw new Error('Use an approved same-origin HTTPS collector');
++  }
++  const visit_id = win.crypto.randomUUID();
++  const attribution = classifyTraffic({ search: win.location.search, referrer: win.document.referrer });
++  const device = win.matchMedia('(max-width: 767px)').matches ? 'mobile' : 'desktop';
++  const allowed = new Set(['page_view', 'form_start', 'step_complete', 'submit_attempt', 'submit_error', 'lead']);
++  const send = ({ event, step }) => {
++    if (!allowed.has(event)) return;
++    try {
++      if (win.localStorage.getItem('qa-funnel-opt-in') !== 'yes'
++        || win.localStorage.getItem('qa-analytics-disabled') === 'true'
++        || win.navigator.globalPrivacyControl || win.navigator.doNotTrack === '1') return;
++    } catch { return; }
++    if (event === 'step_complete' && ![1, 2, 3].includes(step)) return;
++    const payload = {
++      event_id: win.crypto.randomUUID(), visit_id, event_name: event,
++      step: event === 'step_complete' ? step : null, ...attribution, device,
++    };
++    win.fetch(url.href, {
++      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-qa-consent': 'yes' },
++      body: JSON.stringify(payload), keepalive: true, credentials: 'omit',
++    }).catch(() => {});
++  };
++  const listener = event => send(event.detail || {});
++  win.addEventListener('qa:analytics', listener);
++  send({ event: 'page_view' });
++  return () => win.removeEventListener('qa:analytics', listener);
 +}
++
++export function createFormAnalytics(form, win = window) {
++  let stopTracking;
++  let formStarted = false;
++  function updatePreference() {
++    try {
++      const allowed = win.localStorage.getItem('qa-funnel-opt-in') === 'yes'
++        && win.localStorage.getItem('qa-analytics-disabled') !== 'true'
++        && !win.navigator.globalPrivacyControl && win.navigator.doNotTrack !== '1';
++      if (allowed && !stopTracking) {
++        stopTracking = installCollector({ endpoint: '/api/form-event', consent: true, win });
++        formStarted = false;
++      } else if (!allowed && stopTracking) {
++        stopTracking();
++        stopTracking = undefined;
++      }
++    } catch { /* Analytics must never prevent a quote request. */ }
++  }
++  function signal(event, step) {
++    if (!stopTracking) return;
++    if (!formStarted) {
++      formStarted = true;
++      win.dispatchEvent(new CustomEvent('qa:analytics', { detail: { event: 'form_start' } }));
++    }
++    if (event !== 'form_start') win.dispatchEvent(new CustomEvent('qa:analytics', { detail: { event, step } }));
++  }
++  updatePreference();
++  win.addEventListener('qa:funnel-preference', updatePreference);
++  win.addEventListener('storage', updatePreference);
++  form.addEventListener('input', () => signal('form_start'));
++  form.addEventListener('change', () => signal('form_start'));
++  return signal;
++}
+diff --git a/src/funnel.html b/src/funnel.html
+index 51a7a85..0a15a8d 100644
+--- a/src/funnel.html
++++ b/src/funnel.html
+@@ -73,10 +73,11 @@
+   caret-color: var(--navy);
+   box-shadow: inset 0 0 0 1000px var(--entry-fill);
+ }
++.form-analytics{margin:16px 0;padding:12px 14px;background:#f3f7fa;border:1px solid #d7e2e9;border-radius:10px}.form-analytics label{display:flex;align-items:center;gap:9px;font-size:14px;font-weight:600;cursor:pointer}.form-analytics input[type="checkbox"]{width:18px;height:18px;flex:none;margin:0;accent-color:#203b5e}.form-analytics p{font-size:12px;line-height:1.5;margin:7px 0 0;color:#526775}.form-analytics a{color:#203b5e}
+ </style><script src="/funnel.js" type="module"></script></head><body>
+ <header class="hero"><div class="wrap"><nav class="nav" aria-label="Main"><a aria-label="QuoteAuthority home" class="brand" href="#top"><svg aria-hidden="true" class="logo" viewBox="0 0 64 72" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="qaShieldMint" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9affea"/><stop offset="1" stop-color="#20d9b7"/></linearGradient></defs><path d="M32 4 L57 15 V34 C57 50 47 61 32 68 C17 61 7 50 7 34 V15 Z" fill="none" stroke="url(#qaShieldMint)" stroke-width="6" stroke-linejoin="round"/><path d="M19 35 L29 45 L56 17" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="square" stroke-linejoin="miter"/></svg><span>Quote<b>Authority</b><small>INSURANCE QUOTE REQUESTS</small></span></a><a class="portal-link" href="/agent">Agent Portal</a></nav><div class="hero-grid" id="top"><div><div class="eyebrow">Currently serving Louisiana only</div><h1>Insurance Quotes<br/>Made <span>Simple.</span></h1><p>Tell us what coverage you need. A licensed insurance professional will contact you to review your request.</p><ul class="checks"><li>Quick, easy request</li><li>Connect with a licensed insurance professional</li><li>No obligation to purchase</li></ul><a class="cta" href="#request">Request My Quote →</a></div></div></div></header>
+ 
+-<main id="main"><section class="section formzone" id="request"><div class="wrap"><div class="formbox"><h2>Request Your Insurance Quote</h2><p class="intro">Currently accepting Louisiana insurance quote requests only. About one minute. No obligation to purchase.</p><p id="reviewNotice" class="notice" hidden>Private preview: use your own contact details. You’ll receive a test confirmation email; this won’t start a real quote request.</p><ol id="stepLabel" aria-label="Quote request progress">
++<main id="main"><section class="section formzone" id="request"><div class="wrap"><div class="formbox"><h2>Request Your Insurance Quote</h2><p class="intro">Currently accepting Louisiana insurance quote requests only. About one minute. No obligation to purchase.</p><p id="reviewNotice" class="notice" hidden>Private preview: use your own contact details. You’ll receive a test confirmation email; this won’t start a real quote request.</p><div class="form-analytics"><label><input type="checkbox" id="funnelPreference"/><span>Allow optional form analytics</span></label><p>Help us improve this form by measuring page visits and completed steps. Contact details and answers are excluded. You can change this choice here or on our <a href="/privacy">Privacy page</a>.</p></div><ol id="stepLabel" aria-label="Quote request progress">
+   <li aria-current="step"><span aria-hidden="true">1</span> Coverage</li>
+   <li><span aria-hidden="true">2</span> Insurance</li>
+   <li><span aria-hidden="true">3</span> Contact</li>
 diff --git a/src/funnel.js b/src/funnel.js
-index a6d88a2..1654b9e 100644
+index a6d88a2..e7d1b18 100644
 --- a/src/funnel.js
 +++ b/src/funnel.js
-@@ -45,8 +45,17 @@ function markComplete(index, complete) {
+@@ -2,6 +2,7 @@ import { platformContext } from './platform.js';
+ import { trackQuoteSubmission } from './analytics.js';
+ import { requestJson, submitRequest } from './request.js';
+ import { createVerification, submitVerifiedRequest } from './verification.js';
++import { createFormAnalytics } from './collector.mjs';
+ let configPromise;
+ function getFormConfig() {
+   if (!configPromise) configPromise = requestJson('/api/config').then(config => {
+@@ -45,8 +46,9 @@ function markComplete(index, complete) {
    }
  }
  
-+function funnelSignal(event, step) {
-+  window.dispatchEvent(new CustomEvent('qa:analytics',{detail:{event,step}}));
-+}
-+try {
-+  if(localStorage.getItem('qa-funnel-opt-in')==='yes' && !navigator.globalPrivacyControl && navigator.doNotTrack!=='1'){
-+    const tracking=import('./collector.mjs').then(m=>m.installCollector({endpoint:'/api/form-event',consent:true})).catch(()=>{});
-+    form.addEventListener('input',()=>tracking.then(()=>funnelSignal('form_start')),{once:true});
-+  }
-+} catch {}
++const funnelSignal = createFormAnalytics(form);
  function show(next) {
 -  if (next > current) markComplete(current, true);
 +  if (next > current) { markComplete(current, true); funnelSignal('step_complete', current+1); }
    indicators[current].removeAttribute('aria-current');
    current = next;
    indicators[current].setAttribute('aria-current', 'step');
-@@ -180,7 +189,9 @@ form.addEventListener('submit',async e=>{
+@@ -180,7 +182,9 @@ form.addEventListener('submit',async e=>{
    controls.forEach(control=>control.disabled=true);
    form.setAttribute('aria-busy','true');btn.textContent='Sending…';
    try{
@@ -201,7 +336,7 @@ index a6d88a2..1654b9e 100644
      try { trackQuoteSubmission(result); } catch {}
      form.reset();clearSubmissionKey();syncTypes(null);
      steps.forEach(s=>s.classList.remove('active'));
-@@ -195,6 +206,7 @@ form.addEventListener('submit',async e=>{
+@@ -195,6 +199,7 @@ form.addEventListener('submit',async e=>{
      msg.replaceChildren(confirmation,result.test?'Thank you for testing QuoteAuthority. This is a preview request; no quote follow-up is needed.':'A licensed insurance professional will contact you to review your request.',reference);
      msg.focus({preventScroll:true});
    }catch(err){
@@ -420,7 +555,7 @@ index 8e57fc5..9c64b3b 100644
  <section class="section-row"><h3>Activity</h3><ul class="updates" id="events"></ul></section></div></div>
  </div>
 diff --git a/src/portal.js b/src/portal.js
-index 0721e0a..748563d 100644
+index 0721e0a..9abaf7e 100644
 --- a/src/portal.js
 +++ b/src/portal.js
 @@ -6,8 +6,8 @@ const zone = new Intl.DateTimeFormat('en-US', {
@@ -559,7 +694,7 @@ index 0721e0a..748563d 100644
 +    ['Invalid / duplicate / unreviewed',[t.invalid,t.duplicate,t.unreviewed].join(' / ')],['Reached contact stage',percent(t.contacted,t.leads)],['Reached quote stage',percent(t.quoted,t.leads)],
 +    ['Policy sale / requests',percent(t.sold,t.leads)],['Policy sale / quoted',percent(t.sold,t.quoted)],['Average minutes to first recorded contact stage',t.timed?(t.minutes/t.timed).toFixed(1):'—']
 +  ],'Quoted and sold count toward contact. Recorded outcomes include prior statuses for the lead cohort.'),
-+  matrixTable('Website funnel',['Stage','Page visits','% of measured visits'],[['Page view','views'],['Started form','starts'],['Completed coverage','coverage'],['Completed insurance','insurance'],['Attempted submission','attempts'],['Received confirmation','confirmations'],['Had submission error','errors']].map(([label,key])=>[label,sums(key),percent(sums(key),views)]),'Counts distinct opted-in page visits by stage. An error can occur on a visit that later succeeds.'),
++  matrixTable('Website funnel',['Stage','Page visits','% of measured visits'],[['Page view','views'],['Started form','starts'],['Completed coverage','coverage'],['Completed insurance','insurance'],['Attempted submission','attempts'],['Received confirmation','confirmations'],['Had submission error','errors']].map(([label,key])=>[label,sums(key),percent(sums(key),views)]),'Measures visits from the point visitors allow optional form analytics. Earlier activity is unavailable. An error can occur on a visit that later succeeds.'),
 +  matrixTable('Traffic sources',['Platform','Homepage views'],r.traffic.map(row=>[row.platform,row.views])),
 +  matrixTable('Funnel by source and device',['Source','Device','Visits','Starts','Confirmed','Conversion'],r.funnel.map(x=>[x.source,x.device,x.views,x.starts,x.confirmations,percent(x.confirmations,x.views)])),
 +  matrixTable('Advertising by campaign',['Platform','Campaign','Spend','Impressions','Clicks','CTR','CPC','CPM','Matched paid leads','Paid CPL'],r.spend.map(x=>[x.platform,x.campaign_name,dollars(x.spend),x.impressions,x.clicks,percent(x.clicks,x.impressions),dollars(x.clicks>0?x.spend/x.clicks:null),dollars(x.impressions>0?1000*x.spend/x.impressions:null),x.paidLeads,dollars(x.paidCpl)]),'Paid CPL uses leads with matching platform, campaign and paid attribution.')];
