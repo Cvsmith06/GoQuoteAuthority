@@ -24,16 +24,16 @@ index bb555a2..420c2ee 100644
 +  + 'const emailLogoBase64 = ' + JSON.stringify(emailLogoBase64) + ';\n' + emailSource + '\n' + matrixCode + '\n' + publicFormSource + '\n' + portalAuthSource + '\n' + zipSource + '\n' + smsSource + '\n' + platformSourceCode + '\n' + source);
 diff --git a/scripts/funnel-tracking.test.mjs b/scripts/funnel-tracking.test.mjs
 new file mode 100644
-index 0000000..c30e89c
+index 0000000..d15581f
 --- /dev/null
 +++ b/scripts/funnel-tracking.test.mjs
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,70 @@
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
 +import { createFormAnalytics } from '../src/collector.mjs';
 +import { startAnalytics } from '../src/analytics.js';
 +
-+function fixture() {
++function fixture(initial = {}) {
 +  const stored = new Map(), sent = [], form = new EventTarget(), win = new EventTarget();
 +  const preference = { checked: false, disabled: false };
 +  Object.assign(win, {
@@ -44,6 +44,11 @@ index 0000000..c30e89c
 +      createElement: () => ({}), head: { append() {} } },
 +    fetch: async (url, options) => { if (url.endsWith('/api/form-event')) sent.push(JSON.parse(options.body)); },
 +  });
++  if (initial.choice) stored.set('qa-funnel-opt-in', initial.choice);
++  if (initial.dnt) win.navigator.doNotTrack = '1';
++  if (initial.gpc) win.navigator.globalPrivacyControl = true;
++  if (initial.disabled) stored.set('qa-analytics-disabled', 'true');
++  if (initial.storageError) win.localStorage.getItem = () => { throw Error('Storage unavailable'); };
 +  const signal = createFormAnalytics(form, win);
 +  function choose(value) {
 +    stored.set('qa-funnel-opt-in', value);
@@ -52,13 +57,10 @@ index 0000000..c30e89c
 +  return { win, form, stored, sent, signal, choose, preference };
 +}
 +
-+test('visible homepage choice starts the current visit and tracks form stages once per visit', () => {
++test('basic measurement starts without a checkbox and records form stages once per visit', () => {
 +  const f = fixture();
 +  startAnalytics(f.win, f.win.document);
-+  f.form.dispatchEvent(new Event('input'));
-+  assert.equal(f.sent.length, 0);
-+  f.preference.checked = true;
-+  f.preference.onchange();
++  assert.deepEqual(f.sent.map(e => e.event_name), ['page_view']);
 +  f.form.dispatchEvent(new Event('input'));
 +  f.form.dispatchEvent(new Event('change'));
 +  f.signal('step_complete', 1); f.signal('step_complete', 2);
@@ -75,7 +77,7 @@ index 0000000..c30e89c
 +
 +test('privacy signals and declined choices prevent funnel events, including after storage changes', () => {
 +  for (const preference of ['declined', 'dnt', 'gpc', 'disabled']) {
-+    const f = fixture();
++    const f = fixture({choice: preference === 'declined' ? 'no' : undefined, dnt: preference === 'dnt', gpc: preference === 'gpc', disabled: preference === 'disabled'});
 +    if (preference === 'dnt') f.win.navigator.doNotTrack = '1';
 +    if (preference === 'gpc') f.win.navigator.globalPrivacyControl = true;
 +    if (preference === 'disabled') f.stored.set('qa-analytics-disabled', 'true');
@@ -91,6 +93,10 @@ index 0000000..c30e89c
 +test('autofilled progression records a start even without an input event', () => {
 +  const f = fixture(); f.choose('yes'); f.signal('step_complete', 1);
 +  assert.deepEqual(f.sent.map(e => e.event_name), ['page_view', 'form_start', 'step_complete']);
++});
++
++test('unreadable privacy preferences fail closed without breaking the form', () => {
++ const f=fixture({storageError:true}); f.form.dispatchEvent(new Event('input')); f.signal('submit_attempt'); assert.equal(f.sent.length,0);
 +});
 diff --git a/scripts/matrix.test.mjs b/scripts/matrix.test.mjs
 new file mode 100644
@@ -155,7 +161,7 @@ index 0000000..fa3c098
 +  }finally{global.fetch=original;env.DB.close();}
 +});
 diff --git a/src/analytics.js b/src/analytics.js
-index 771c56f..dc87b61 100644
+index 771c56f..3dc81e8 100644
 --- a/src/analytics.js
 +++ b/src/analytics.js
 @@ -38,12 +38,23 @@ export function startAnalytics(win = window, doc = document) {
@@ -164,7 +170,7 @@ index 771c56f..dc87b61 100644
    const status = doc.getElementById('analyticsChoiceStatus');
 +  const pref=doc.getElementById('funnelPreference');
 +  if(pref){
-+    try{pref.checked=!disabled && win.localStorage.getItem('qa-funnel-opt-in')==='yes';}catch{}
++    try{pref.checked=!disabled && win.localStorage.getItem('qa-funnel-opt-in')!=='no';}catch{}
 +    pref.disabled=disabled;
 +    pref.onchange=()=>{
 +      try { win.localStorage.setItem('qa-funnel-opt-in',pref.checked?'yes':'no'); }
@@ -182,6 +188,14 @@ index 771c56f..dc87b61 100644
        let saved = true;
        try { win.localStorage.setItem(OPT_OUT, 'true'); } catch { saved = false; }
        for (const cookie of doc.cookie.split(';')) {
+@@ -53,6 +64,7 @@ export function startAnalytics(win = window, doc = document) {
+           doc.cookie = name + '=; Max-Age=0; Path=/' + domain;
+         }
+       }
++      win.dispatchEvent?.(new Event('qa:funnel-preference'));
+       choice.textContent = 'Analytics disabled in this browser';
+       choice.disabled = true;
+       status.textContent = saved ? 'Your preference is saved. You can still request a quote.' : 'Disabled for this page. Browser storage is unavailable, so this preference could not be saved.';
 diff --git a/src/attribution.mjs b/src/attribution.mjs
 new file mode 100644
 index 0000000..7c6658e
@@ -214,15 +228,15 @@ index 0000000..7c6658e
 +}
 diff --git a/src/collector.mjs b/src/collector.mjs
 new file mode 100644
-index 0000000..ea93a9a
+index 0000000..f34ca27
 --- /dev/null
 +++ b/src/collector.mjs
 @@ -0,0 +1,68 @@
 +import { classifyTraffic } from './attribution.mjs';
 +
 +// Visit identifiers last only for this page. Events contain no form answers.
-+export function installCollector({ endpoint, consent = false, win = window } = {}) {
-+  if (!consent || !endpoint || !win.crypto?.randomUUID) return () => {};
++export function installCollector({ endpoint, enabled = false, win = window } = {}) {
++  if (!enabled || !endpoint || !win.crypto?.randomUUID) return () => {};
 +  const url = new URL(endpoint, win.location.origin);
 +  if (url.protocol !== 'https:' || url.origin !== win.location.origin) {
 +    throw new Error('Use an approved same-origin HTTPS collector');
@@ -234,7 +248,7 @@ index 0000000..ea93a9a
 +  const send = ({ event, step }) => {
 +    if (!allowed.has(event)) return;
 +    try {
-+      if (win.localStorage.getItem('qa-funnel-opt-in') !== 'yes'
++      if (win.localStorage.getItem('qa-funnel-opt-in') === 'no'
 +        || win.localStorage.getItem('qa-analytics-disabled') === 'true'
 +        || win.navigator.globalPrivacyControl || win.navigator.doNotTrack === '1') return;
 +    } catch { return; }
@@ -244,7 +258,7 @@ index 0000000..ea93a9a
 +      step: event === 'step_complete' ? step : null, ...attribution, device,
 +    };
 +    win.fetch(url.href, {
-+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-qa-consent': 'yes' },
++      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-qa-measurement': 'basic-v1' },
 +      body: JSON.stringify(payload), keepalive: true, credentials: 'omit',
 +    }).catch(() => {});
 +  };
@@ -259,11 +273,11 @@ index 0000000..ea93a9a
 +  let formStarted = false;
 +  function updatePreference() {
 +    try {
-+      const allowed = win.localStorage.getItem('qa-funnel-opt-in') === 'yes'
++      const allowed = win.localStorage.getItem('qa-funnel-opt-in') !== 'no'
 +        && win.localStorage.getItem('qa-analytics-disabled') !== 'true'
 +        && !win.navigator.globalPrivacyControl && win.navigator.doNotTrack !== '1';
 +      if (allowed && !stopTracking) {
-+        stopTracking = installCollector({ endpoint: '/api/form-event', consent: true, win });
++        stopTracking = installCollector({ endpoint: '/api/form-event', enabled: true, win });
 +        formStarted = false;
 +      } else if (!allowed && stopTracking) {
 +        stopTracking();
@@ -538,7 +552,7 @@ index 8e57fc5..9c64b3b 100644
  <section class="section-row"><h3>Activity</h3><ul class="updates" id="events"></ul></section></div></div>
  </div>
 diff --git a/src/portal.js b/src/portal.js
-index 0721e0a..9abaf7e 100644
+index 0721e0a..70f7365 100644
 --- a/src/portal.js
 +++ b/src/portal.js
 @@ -6,8 +6,8 @@ const zone = new Intl.DateTimeFormat('en-US', {
@@ -677,7 +691,7 @@ index 0721e0a..9abaf7e 100644
 +    ['Invalid / duplicate / unreviewed',[t.invalid,t.duplicate,t.unreviewed].join(' / ')],['Reached contact stage',percent(t.contacted,t.leads)],['Reached quote stage',percent(t.quoted,t.leads)],
 +    ['Policy sale / requests',percent(t.sold,t.leads)],['Policy sale / quoted',percent(t.sold,t.quoted)],['Average minutes to first recorded contact stage',t.timed?(t.minutes/t.timed).toFixed(1):'—']
 +  ],'Quoted and sold count toward contact. Recorded outcomes include prior statuses for the lead cohort.'),
-+  matrixTable('Website funnel',['Stage','Page visits','% of measured visits'],[['Page view','views'],['Started form','starts'],['Completed coverage','coverage'],['Completed insurance','insurance'],['Attempted submission','attempts'],['Received confirmation','confirmations'],['Had submission error','errors']].map(([label,key])=>[label,sums(key),percent(sums(key),views)]),'Measures visits from the point visitors allow optional form analytics. Earlier activity is unavailable. An error can occur on a visit that later succeeds.'),
++  matrixTable('Website funnel',['Stage','Page visits','% of measured visits'],[['Page view','views'],['Started form','starts'],['Completed coverage','coverage'],['Completed insurance','insurance'],['Attempted submission','attempts'],['Received confirmation','confirmations'],['Had submission error','errors']].map(([label,key])=>[label,sums(key),percent(sums(key),views)]),'Measures eligible page visits automatically, excluding analytics opt-outs and browser privacy signals. Earlier visits are not backfilled; blockers may reduce counts. An error can occur on a visit that later succeeds.'),
 +  matrixTable('Traffic sources',['Platform','Homepage views'],r.traffic.map(row=>[row.platform,row.views])),
 +  matrixTable('Funnel by source and device',['Source','Device','Visits','Starts','Confirmed','Conversion'],r.funnel.map(x=>[x.source,x.device,x.views,x.starts,x.confirmations,percent(x.confirmations,x.views)])),
 +  matrixTable('Advertising by campaign',['Platform','Campaign','Spend','Impressions','Clicks','CTR','CPC','CPM','Matched paid leads','Paid CPL'],r.spend.map(x=>[x.platform,x.campaign_name,dollars(x.spend),x.impressions,x.clicks,percent(x.clicks,x.impressions),dollars(x.clicks>0?x.spend/x.clicks:null),dollars(x.impressions>0?1000*x.spend/x.impressions:null),x.paidLeads,dollars(x.paidCpl)]),'Paid CPL uses leads with matching platform, campaign and paid attribution.')];
@@ -720,7 +734,7 @@ index 0721e0a..9abaf7e 100644
 +  };
 +}
 diff --git a/src/privacy.html b/src/privacy.html
-index f9f6044..b9c3565 100644
+index f9f6044..8b599ca 100644
 --- a/src/privacy.html
 +++ b/src/privacy.html
 @@ -5,7 +5,7 @@
@@ -728,7 +742,7 @@ index f9f6044..b9c3565 100644
  <h2>Text messaging and consent</h2><p>Providing your phone number and submitting a request does not enroll you in automated text messages. Text confirmations, status updates, and related service follow-up require the separate, optional SMS checkbox. We record your choice with the submission time and disclosure version. Consent is not required to submit a request or purchase insurance or services. Reply STOP to opt out or HELP for help. Message frequency varies; message and data rates may apply. We do not sell or share mobile messaging opt-in information or consent with third parties or affiliates for their own marketing or promotional purposes. Messaging service providers receive the information needed to deliver the messages you authorize and process opt-out requests.</p>
  <h2>Cookies, local storage, and attribution</h2><p>Customers can submit a request without creating an account. The agent portal requires sign-in. The form uses browser session storage to help prevent duplicate requests if a submission is retried. We collect campaign parameters in page URLs to understand where requests originate. Hosting and anti-spam providers may process device, browser, network, or other technical information needed to operate and secure the site. We do not currently use advertising pixels on this website. If we add them or materially change how we use information, we will update this notice and obtain any consent required by applicable law.</p>
 -<h2>Website analytics</h2><p>Our internal dashboard also counts homepage views by referring platform in hourly totals. This counter stores only the platform, hour, and count; it does not store visitor identifiers, contact details, full URLs, or IP addresses. It honors the same analytics opt-out, Global Privacy Control, and Do Not Track choices described below.</p><p>We use Google Analytics to measure visits, page views, referral sources, campaign performance, and completed quote requests on our public website. Google Analytics uses cookies and processes technical information, including browser and device information and approximate location. We do not send the names, email addresses, phone numbers, ZIP codes, insurance selections, or receipt identifiers entered on our quote form to Google Analytics. We do not install Analytics on the agent portal or its sign-in pages. Advertising personalization and Google signals are disabled in our website tracking configuration.</p><p>We honor browser Global Privacy Control and Do Not Track signals by not loading Analytics. You may also disable Analytics for this browser below. This choice does not affect your ability to submit a quote request. See <a href="https://policies.google.com/technologies/partner-sites" rel="noopener noreferrer">how Google uses information from sites that use its services</a>.</p><p><button id="analyticsChoice" type="button">Disable analytics in this browser</button></p><p id="analyticsChoiceStatus" role="status"></p><noscript>Analytics does not run when JavaScript is disabled.</noscript>
-+<h2>Website analytics</h2><p>Our internal dashboard also counts homepage views by referring platform in hourly totals. This counter stores only the platform, hour, and count; it does not store visitor identifiers, contact details, full URLs, or IP addresses. It honors the same analytics opt-out, Global Privacy Control, and Do Not Track choices described below.</p><p>We use Google Analytics to measure visits, page views, referral sources, campaign performance, and completed quote requests on our public website. Google Analytics uses cookies and processes technical information, including browser and device information and approximate location. We do not send the names, email addresses, phone numbers, ZIP codes, insurance selections, or receipt identifiers entered on our quote form to Google Analytics. We do not install Analytics on the agent portal or its sign-in pages. Advertising personalization and Google signals are disabled in our website tracking configuration.</p><p>We honor browser Global Privacy Control and Do Not Track signals by not loading Analytics. You may also disable Analytics for this browser below. This choice does not affect your ability to submit a quote request. See <a href="https://policies.google.com/technologies/partner-sites" rel="noopener noreferrer">how Google uses information from sites that use its services</a>.</p><p>Optional form analytics counts the steps completed during one page visit, source, and device category. It excludes contact and quote details. Event records expire after 90 days.</p><p><label><input type="checkbox" id="funnelPreference"> Allow optional form analytics in this browser</label></p><p><button id="analyticsChoice" type="button">Disable analytics in this browser</button></p><p id="analyticsChoiceStatus" role="status"></p><noscript>Analytics does not run when JavaScript is disabled.</noscript>
++<h2>Website analytics</h2><p>Our internal dashboard also counts homepage views by referring platform in hourly totals. This counter stores only the platform, hour, and count; it does not store visitor identifiers, contact details, full URLs, or IP addresses. It honors the same analytics opt-out, Global Privacy Control, and Do Not Track choices described below.</p><p>We use Google Analytics to measure visits, page views, referral sources, campaign performance, and completed quote requests on our public website. Google Analytics uses cookies and processes technical information, including browser and device information and approximate location. We do not send the names, email addresses, phone numbers, ZIP codes, insurance selections, or receipt identifiers entered on our quote form to Google Analytics. We do not install Analytics on the agent portal or its sign-in pages. Advertising personalization and Google signals are disabled in our website tracking configuration.</p><p>We honor browser Global Privacy Control and Do Not Track signals by not loading Analytics. You may also disable Analytics for this browser below. This choice does not affect your ability to submit a quote request. See <a href="https://policies.google.com/technologies/partner-sites" rel="noopener noreferrer">how Google uses information from sites that use its services</a>.</p><p>Basic form measurement runs automatically unless you opt out or your browser sends Global Privacy Control or Do Not Track. It counts page visits, form starts, completed steps, submission attempts, errors, and confirmations, with source and device categories. A random identifier exists only for the current page and is not stored in cookies or linked to your lead record. Event payloads exclude contact details, form answers, full URLs, and advertising click identifiers. Event records expire after 90 days. Previously saved opt-outs remain honored. You can turn this measurement off below without affecting your quote request.</p><p><label><input type="checkbox" id="funnelPreference"> Allow basic form measurement in this browser</label></p><p><button id="analyticsChoice" type="button">Disable analytics in this browser</button></p><p id="analyticsChoiceStatus" role="status"></p><noscript>Analytics does not run when JavaScript is disabled.</noscript>
  <h2>Retention and security</h2><p>We use reasonable safeguards intended to protect request information and limit access to authorized personnel and service providers. We retain information for as long as reasonably necessary to process requests, document consent, prevent abuse, resolve disputes, and comply with applicable obligations. Retention periods may vary by record type. You may request deletion, subject to legal and operational exceptions. No online service can guarantee absolute security.</p>
  <h2>Your choices and requests</h2><p>You may contact us to ask about the personal information we hold or request correction or deletion, subject to applicable law and legitimate recordkeeping needs. To stop service-related email messages, contact us; certain transactional messages may still be needed to complete an active request.</p>
  <h2>Children</h2><p>This service is not intended for children under 18, and we do not knowingly solicit insurance requests from children.</p>
@@ -768,7 +782,7 @@ index 0000000..92aa697
 +}
 +// Browser-reported lead events are funnel signals only, not authoritative lead counts.
 diff --git a/src/worker.js b/src/worker.js
-index fdc8ae0..2b1aab6 100644
+index fdc8ae0..0738a6a 100644
 --- a/src/worker.js
 +++ b/src/worker.js
 @@ -346,7 +346,7 @@ async function listLeads(url, env, ctx, agent) {
@@ -794,7 +808,7 @@ index fdc8ae0..2b1aab6 100644
          if (request.headers.get('origin') !== url.origin) throw new RequestError(403, 'Open the form or portal directly to continue.');
        }
 +      if (method === 'POST' && path === '/api/form-event') {
-+        if(!intake.enabled || request.headers.get('x-qa-consent') !== 'yes') return json({counted:false},403);
++        if(!intake.enabled || request.headers.get('x-qa-measurement') !== 'basic-v1') return json({counted:false},403);
 +        if(request.headers.get('DNT')==='1' || request.headers.get('Sec-GPC')==='1' || /bot|crawler|spider|headless/i.test(request.headers.get('user-agent')||''))return json({counted:false});
 +        const event=await readJson(request);
 +        if(!validateEvent(event))throw new RequestError(422,'Invalid form event.');
