@@ -360,10 +360,29 @@ index 0000000..a204722
 +    overhead,contribution,profit:contribution!=null && overhead!=null?contribution-overhead:null};
 +}
 diff --git a/src/portal.html b/src/portal.html
-index 8e57fc5..5b44fe0 100644
+index 8e57fc5..e4242ad 100644
 --- a/src/portal.html
 +++ b/src/portal.html
-@@ -87,13 +87,23 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+@@ -15,14 +15,15 @@
+ .panel{background:white;border:1px solid var(--line);border-radius:12px;padding:20px;min-width:0}.heading,.page-controls,.edit-controls{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.heading .sub{margin-top:4px}.notice{padding:10px 14px;border-radius:8px;background:#fff6e1;color:#73531b;font-size:12px;margin:12px 0}.error{color:#a32929}.scope-note{font-size:11px;color:var(--muted)}.scope-note strong{color:var(--ink)}.attention{display:flex;align-items:center;gap:10px;margin-bottom:20px;flex-wrap:wrap}.attention>span{font-weight:700;font-size:12px}.attention button{font-size:12px;min-height:34px}.attention b{margin-left:7px;background:#edf2f5;border-radius:4px;padding:2px 6px}.attention button.active{border-color:var(--green);background:#e7f8f1}.visual-grid{display:grid;grid-template-columns:1.55fr 1fr 1fr;gap:16px;margin-bottom:20px}.chart{height:148px;display:flex;gap:7px;align-items:end;margin-top:20px}.chart-column{flex:1;min-width:0;text-align:center}.bar-track{height:112px;display:flex;align-items:end;justify-content:center}.bar{width:100%;max-width:35px;min-height:2px;background:#39caa5;border-radius:4px 4px 0 0}.chart-column small{font-size:9px;color:var(--muted);display:block;margin-top:6px}.chart-column strong{font-size:10px;display:block;margin-bottom:3px;font-weight:500}.pipeline{display:grid;gap:10px;margin-top:18px}.pipeline-line{display:grid;grid-template-columns:100px 1fr 35px;gap:10px;align-items:center;font-size:11px}.progress{height:7px;border-radius:5px;background:#edf2f5;overflow:hidden}.progress i{height:100%;display:block;background:var(--status-color)}.pipeline-line b{text-align:right;font-variant-numeric:tabular-nums}.age-list{display:grid;gap:13px;margin-top:18px}.age-row{display:flex;justify-content:space-between;gap:10px;font-size:12px}.age-row strong{font-size:17px;line-height:1}.age-footer{border-top:1px solid var(--line);padding-top:13px;margin-top:15px;font-size:11px;color:var(--muted)}
+ .inbox{margin-bottom:20px}.toolbar{display:grid;grid-template-columns:minmax(230px,2fr) repeat(4,minmax(110px,1fr)) auto;gap:10px;align-items:end;margin:18px 0 10px}.filter-secondary{display:flex;align-items:end;gap:12px;margin:0 0 16px}.filter-secondary label{min-width:155px}.filter-secondary .filter-hint{margin-left:auto;font-size:11px;color:var(--muted)}.table-scroll,.report-scroll{overflow-x:auto}.lead-table{width:100%;border-collapse:collapse;font-size:12px;min-width:1060px}.lead-table th{background:#f4f7f9;color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.6px;text-align:left;white-space:nowrap;padding:10px}.lead-table td{padding:13px 10px;border-bottom:1px solid #e5ecf0;vertical-align:middle}.lead-table tbody tr:hover{background:#f4fbf8}.lead-table td:first-child{min-width:165px}.lead-table td.contact-cell{max-width:230px}.lead-table .meta{display:block;color:var(--muted);font-size:10px;margin-top:4px;overflow-wrap:anywhere}.lead-name{font-size:13px;font-weight:750;color:var(--ink)}.lead-table a{font-size:11px;overflow-wrap:anywhere}.page-controls{padding-top:13px}.page-controls p{margin:0}.pager{display:flex;gap:8px}.pager button{font-size:12px}.empty{padding:35px 15px;text-align:center;color:var(--muted)}
+ [data-status="New"], .status-select option[value="New"], .status-select:has(option[value="New"]:checked) { --status-color: #df182c; --status-ink: white; }
+-[data-status="Contacted"], .status-select option[value="Contacted"], .status-select:has(option[value="Contacted"]:checked) { --status-color: #f0eaff; --status-ink: #6a4691; }
+-[data-status="Quoted"], .status-select option[value="Quoted"], .status-select:has(option[value="Quoted"]:checked) { --status-color: #ffdf18; --status-ink: #182436; }
++[data-status="Contacted"], .status-select option[value="Contacted"], .status-select:has(option[value="Contacted"]:checked) { --status-color: #7c3aed; --status-ink: white; }
++[data-status="Quoted"], .status-select option[value="Quoted"], .status-select:has(option[value="Quoted"]:checked) { --status-color: #fff000; --status-ink: #182436; }
+ [data-status="Sold"], .status-select option[value="Sold"], .status-select:has(option[value="Sold"]:checked) { --status-color: #22e65f; --status-ink: #12351e; }
+-[data-status="DNR"], .status-select option[value="DNR"], .status-select:has(option[value="DNR"]:checked) { --status-color: #f8eee5; --status-ink: #855b33; }
++[data-status="DNR"], .status-select option[value="DNR"], .status-select:has(option[value="DNR"]:checked) { --status-color: #142d50; --status-ink: white; }
+ .status, .status-select option:not([value=""]), .status-select:has(option:checked:not([value=""])) {
+   background-color: var(--status-color, #525e6c);
+   color: var(--status-ink, white);
+ }
++.lead-row{cursor:pointer}.inline-status{min-width:145px;min-height:38px;font-weight:700;font-size:12px;border-color:transparent}.inline-status:disabled{opacity:.7;cursor:wait}
+ .status-select option { background-color: white; color: var(--ink); }
+ .status {
+   display: inline-block;
+@@ -87,13 +88,23 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
  <div class="page-controls"><p class="message" id="listMessage" role="status">Loading requests…</p><div class="pager" id="pager" hidden><button type="button" id="previous">Previous</button><button type="button" id="next">Next</button></div></div>
  </section>
  <section id="reports" aria-labelledby="reports-title"><div class="heading" style="margin:28px 0 14px"><div><p class="eyebrow">Know what performs</p><h2 id="reports-title">Performance reports</h2></div><span class="sub">Selected period + data view · independent of inbox filters</span></div>
@@ -388,7 +407,7 @@ index 8e57fc5..5b44fe0 100644
  </div></section>
  <details class="panel definitions"><summary>How these metrics are calculated</summary><ul><li>Dashboard metrics use your assigned leads received in the selected rolling period. Search, status and other inbox filters apply only to the lead table and its export.</li><li>Quoted or sold combines the current Quoted and Sold statuses. Sold conversion is currently Sold divided by all leads in the period. These are current outcomes, not a historical funnel or sales booked during the period.</li><li>First status update averages elapsed time from submission to the first recorded status change. It does not measure actual calls, replies or time to customer contact.</li><li>Open lead age is time since receipt. The attention queue flags New requests older than 24 hours and open requests with no recorded update for 7 days.</li><li>Customer leads excludes the established QA test sources qa-private-test and qa-email-test. Use Test submissions to inspect those requests.</li><li>Daily volume uses UTC calendar days. Other displayed dates use America/Chicago. Period comparison uses the immediately preceding window of equal length.</li></ul></details>
  <p class="footer-note" id="datasetNote"></p>
-@@ -122,7 +132,10 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+@@ -122,7 +133,10 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
        <label>Agent notes<textarea id="notes" maxlength="4000" placeholder="Add a follow-up note"></textarea></label>
  </div>
  <div class="edit-controls"><button type="submit" class="primary" id="saveLead">Save changes</button><p class="message" id="detailMessage" role="status"></p></div>
@@ -401,10 +420,66 @@ index 8e57fc5..5b44fe0 100644
  <section class="section-row"><h3>Activity</h3><ul class="updates" id="events"></ul></section></div></div>
  </div>
 diff --git a/src/portal.js b/src/portal.js
-index 0721e0a..a228496 100644
+index 0721e0a..cb9ddef 100644
 --- a/src/portal.js
 +++ b/src/portal.js
-@@ -207,7 +207,7 @@ async function loadList({ focusLead, announce = true } = {}) {
+@@ -186,6 +186,12 @@ function renderAnalytics(counts, sources, a) {
+ }
+ function buildRow(lead) {
+   const row = node('tr');
++  row.className = 'lead-row';
++  row.onclick = event => {
++    if (row.getAttribute('aria-busy') === 'true' || event.target.closest('a, button, select, input, textarea, label')) return;
++    if (window.getSelection()?.toString()) return;
++    void openLead(lead.id);
++  };
+   const name = node('td'); const nameButton = node('button', lead.first_name + ' ' + lead.last_name, 'text-button lead-name');
+   nameButton.type = 'button'; nameButton.onclick = () => openLead(lead.id);
+   name.append(nameButton, node('span', lead.reference, 'meta'));
+@@ -194,28 +200,57 @@ function buildRow(lead) {
+   const email = node('a', lead.email, 'meta'); email.href = 'mailto:' + encodeURIComponent(lead.email).replace('%40', '@'); contact.append(phone, email);
+   const coverage = node('td', lead.coverage.join(', ')); coverage.append(node('span', lead.currently_insured ? 'Currently insured' : 'Not currently insured', 'meta'));
+   const source = node('td', sourceLabel(lead.source)); source.append(node('span', lead.campaign || 'No campaign', 'meta'));
+-  const statusCell = node('td'); statusCell.append(statusBadge(lead.status));
++  const statusCell = node('td');
++  const statusSelect = node('select', null, 'status-select inline-status');
++  statusSelect.setAttribute('aria-label', 'Status for ' + lead.first_name + ' ' + lead.last_name + ', ' + lead.reference);
++  for (const { value, label } of statuses) statusSelect.append(new Option(label, value));
++  statusSelect.value = lead.status;
++  const statusMessage = node('span', null, 'meta');
++  statusMessage.setAttribute('role', 'status');
++  statusSelect.onchange = async () => {
++    if (statusSelect.value === lead.status) return;
++    statusSelect.disabled = true;
++    row.setAttribute('aria-busy', 'true');
++    notify(statusMessage, 'Saving…');
++    try {
++      const detail = await api('/api/agent/leads/' + lead.id, {
++        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify({ status: statusSelect.value, notes: lead.notes, revision: lead.revision }),
++      });
++      Object.assign(lead, detail.lead);
++      await loadList({ focusLead: lead.id, focusStatus: true, announce: false });
++      if (el('ownerMatrix').open) void refreshMatrix();
++    } catch (error) {
++      statusSelect.value = lead.status;
++      notify(statusMessage, error.message, true);
++    } finally {
++      statusSelect.disabled = false;
++      row.removeAttribute('aria-busy');
++    }
++  };
++  statusCell.append(statusSelect, statusMessage);
+   const received = node('td', zone.format(lead.created_at)); received.append(node('span', elapsed(Math.max(0, Date.now() - lead.created_at)) + ' ago', 'meta'));
+   const actionCell = node('td'); const open = node('button', 'Open', 'small'); open.type = 'button'; open.setAttribute('aria-label', 'Open ' + lead.first_name + ' ' + lead.last_name); open.onclick = () => openLead(lead.id); actionCell.append(open);
+   row.append(name, contact, coverage, node('td', lead.location_label || lead.zip_code), source, statusCell, received, node('td', zone.format(lead.updated_at)), actionCell);
+   return row;
+ }
+ 
+-async function loadList({ focusLead, announce = true } = {}) {
++async function loadList({ focusLead, focusStatus = false, announce = true } = {}) {
+   const request = ++listRequest;
+   if (announce) notify(el('listMessage'), 'Loading requests…');
    const params = filters();
    params.set('offset', page * pageSize);
    try {
@@ -413,7 +488,9 @@ index 0721e0a..a228496 100644
      if (request !== listRequest) return;
      if (!leads.length && matches && page) {
        page = Math.ceil(matches / pageSize) - 1;
-@@ -216,6 +216,7 @@ async function loadList({ focusLead, announce = true } = {}) {
+-      await loadList({ focusLead });
++      await loadList({ focusLead, focusStatus });
+       return;
      }
      const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
      el('assignment').textContent = agent + ' · Assigned quote requests';
@@ -421,7 +498,17 @@ index 0721e0a..a228496 100644
      renderAnalytics(counts, sources, analytics);
      const offline = [];
      if (!delivery.email) offline.push('Email delivery needs setup.');
-@@ -275,6 +276,7 @@ function historyRow(label, state, tag = 'li') {
+@@ -235,7 +270,8 @@ async function loadList({ focusLead, announce = true } = {}) {
+       : total ? 'No leads match your filters.' : 'No quote requests yet.');
+     if (focusLead && !el('leadDialog').open) {
+       const index = leads.findIndex(lead => lead.id === focusLead);
+-      el('leads').children[index]?.querySelector('button')?.focus();
++      const target = el('leads').children[index]?.querySelector(focusStatus ? '.inline-status' : 'button');
++      (target || el('statusFilter')).focus();
+     }
+   } catch (error) {
+     if (request === listRequest) notify(el('listMessage'), error.message, true);
+@@ -275,6 +311,7 @@ function historyRow(label, state, tag = 'li') {
  }
  
  function fillDetail({ lead, events, jobs, delivery }) {
@@ -429,7 +516,7 @@ index 0721e0a..a228496 100644
    current = lead;
    const name = lead.first_name + ' ' + lead.last_name;
    el('detailName').textContent = name;
-@@ -442,3 +444,73 @@ el('signOut').addEventListener('click', async () => {
+@@ -442,3 +479,73 @@ el('signOut').addEventListener('click', async () => {
      alert(error.message);
    }
  });
