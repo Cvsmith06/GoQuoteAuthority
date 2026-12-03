@@ -1,5 +1,5 @@
 diff --git a/scripts/build.mjs b/scripts/build.mjs
-index bb555a2..61c6038 100644
+index bb555a2..e48c2e8 100644
 --- a/scripts/build.mjs
 +++ b/scripts/build.mjs
 @@ -3,6 +3,9 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -12,15 +12,17 @@ index bb555a2..61c6038 100644
    ['/', 'funnel.html', 'text/html'],
    ['/agent', 'portal.html', 'text/html'],
    ['/agent-signin', 'agent-signin.html', 'text/html'],
-@@ -13,6 +16,7 @@ for (const [route, file, type] of [
+@@ -13,6 +16,9 @@ for (const [route, file, type] of [
    ['/analytics.js', 'analytics.js', 'text/javascript'],
    ['/funnel.js', 'funnel.js', 'text/javascript'],
    ['/portal.js', 'portal.js', 'text/javascript'],
 +  ['/matrix-charts.mjs', 'matrix-charts.mjs', 'text/javascript'],
++  ['/lead-timing.mjs', 'lead-timing.mjs', 'text/javascript'],
++  ['/timing-chart.mjs', 'timing-chart.mjs', 'text/javascript'],
    ['/request.js', 'request.js', 'text/javascript'],
    ['/verification.js', 'verification.js', 'text/javascript'],
  ]) {
-@@ -23,12 +27,16 @@ await mkdir(new URL('dist/server/', root), { recursive: true });
+@@ -23,12 +29,16 @@ await mkdir(new URL('dist/server/', root), { recursive: true });
  await mkdir(new URL('dist/.openai/', root), { recursive: true });
  await copyFile(new URL('.openai/hosting.json', root), new URL('dist/.openai/hosting.json', root));
  const portalAuthSource = await readFile(new URL('src/portal-auth.js', root), 'utf8');
@@ -32,31 +34,33 @@ index bb555a2..61c6038 100644
  const publicFormSource = await readFile(new URL('src/public-form.js', root), 'utf8');
  const emailSource = await readFile(new URL('src/email.js', root), 'utf8');
  const emailLogoBase64 = (await readFile(new URL('src/assets/quoteauthority-shield.png', root))).toString('base64');
-+const matrixCode = (await Promise.all(['matrix.mjs','matrix-rpc.mjs','matrix-routes.js','validate-event.mjs'].map(async name =>
++const matrixCode = (await Promise.all(['matrix.mjs','lead-timing.mjs','matrix-rpc.mjs','matrix-routes.js','validate-event.mjs'].map(async name =>
 +  (await readFile(new URL('src/' + name, root), 'utf8'))
-+    .replace("import { platformSource } from './platform.js';", '')
++    .replace(/^import .* from '\.\/platform\.js';$/gm, '')
 +    .replaceAll('export ', '')))).join('\n');
  await writeFile(new URL('dist/server/index.js', root), 'const assets = ' + JSON.stringify(assets) + ';\n'
 -  + 'const emailLogoBase64 = ' + JSON.stringify(emailLogoBase64) + ';\n' + emailSource + '\n' + publicFormSource + '\n' + portalAuthSource + '\n' + zipSource + '\n' + smsSource + '\n' + platformSourceCode + '\n' + source);
 +  + 'const emailLogoBase64 = ' + JSON.stringify(emailLogoBase64) + ';\n' + emailSource + '\n' + matrixCode + '\n' + publicFormSource + '\n' + portalAuthSource + '\n' + zipSource + '\n' + smsSource + '\n' + platformSourceCode + '\n' + source);
 diff --git a/scripts/chart-preview.mjs b/scripts/chart-preview.mjs
 new file mode 100644
-index 0000000..013e572
+index 0000000..961ea91
 --- /dev/null
 +++ b/scripts/chart-preview.mjs
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,15 @@
 +// Local visual fixtures only. Never bundled into the production Worker.
 +import { buildOwnerMatrix } from '../src/matrix.mjs';
++import { buildLeadTiming } from '../src/lead-timing.mjs';
 +export function chartPreviewReport(scenario, start, end) {
-+  if (scenario === 'empty' || start > '2026-12-01' || end < '2026-12-01') return buildOwnerMatrix([],[],[],[],[]);
++  if (scenario === 'empty' || start > '2026-12-01' || end < '2026-11-18') return {...buildOwnerMatrix([],[],[],[],[]),timing:buildLeadTiming([],start,end)};
 +  const sources=['Facebook','Google','Instagram','Direct / unknown','Bing','Email','A very long referral source that must wrap safely','YouTube'];
 +  const leads=Array.from({length:20},(_,i)=>({id:String(i),source:sources[i%sources.length],agent:i<10?'Agency A':'Agency B',
++    created_at:Date.UTC(2026,10,18+i%14,18+i%6),attribution:JSON.stringify({utm_medium:i%3?'paid_social':'social'}),
 +    contacted:i<18,quoted:i<16,sold:i<6||i===10||i===11}));
 +  const values=leads.map(lead=>({lead_id:lead.id,revenue:50,direct_cost:2,quality:'qualified'}));
 +  const funnel=[{source:'Facebook',device:'mobile',views:120,starts:40,coverage:30,insurance:25,attempts:22,confirmations:20,errors:3}];
-+  return buildOwnerMatrix(leads,scenario==='missing'?values.slice(1):values,
++  return {...buildOwnerMatrix(leads,scenario==='missing'?values.slice(1):values,
 +    [{platform:'Meta',campaign_name:'Preview only',spend:scenario==='loss'?1400:scenario==='missing'?0:400}],funnel,
-+    sources.map((platform,i)=>({platform,views:80-i*10})),scenario==='missing'?null:60);
++    sources.map((platform,i)=>({platform,views:80-i*10})),scenario==='missing'?null:60),timing:buildLeadTiming(leads,start,end)};
 +}
 diff --git a/scripts/funnel-tracking.test.mjs b/scripts/funnel-tracking.test.mjs
 new file mode 100644
@@ -133,6 +137,95 @@ index 0000000..d15581f
 +
 +test('unreadable privacy preferences fail closed without breaking the form', () => {
 + const f=fixture({storageError:true}); f.form.dispatchEvent(new Event('input')); f.signal('submit_attempt'); assert.equal(f.sent.length,0);
++});
+diff --git a/scripts/lead-timing.test.mjs b/scripts/lead-timing.test.mjs
+new file mode 100644
+index 0000000..f8efe1b
+--- /dev/null
++++ b/scripts/lead-timing.test.mjs
+@@ -0,0 +1,83 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {buildLeadTiming,selectLeadTiming,timingHourRange} from '../src/lead-timing.mjs';
++import {isPaidAttribution} from '../src/platform.js';
++import {localDatabase} from './sqlite.mjs';
++import worker from '../dist/server/index.js';
++const now=Date.parse('2026-12-03T18:00:00Z');
++const lead=(date,source='Facebook',attribution={utm_medium:'paid_social'})=>({created_at:Date.parse(date),source,attribution:JSON.stringify(attribution)});
++
++test('Central midnight and range boundaries place each request in exactly one weekday/hour',()=>{
++  const input=[lead('2026-12-01T05:59:59Z'),lead('2026-12-01T06:00:00Z'),lead('2026-12-02T05:59:59Z'),lead('2026-12-02T06:00:00Z')];
++  const timing=buildLeadTiming(input,'2026-12-01','2026-12-01',now),data=selectLeadTiming(timing);
++  assert.equal(data.total,2);assert.equal(data.cells[24],1);assert.equal(data.cells[24+23],1);
++  assert.deepEqual(data.days,[0,2,0,0,0,0,0]);assert.deepEqual(timing.dayOccurrences,[0,1,0,0,0,0,0]);
++  assert.equal(timingHourRange(0),'12 AM–1 AM');assert.equal(timingHourRange(23),'11 PM–12 AM');
++});
++test('spring daylight saving skip and repeated fall hour never duplicate or lose requests',()=>{
++  const spring=selectLeadTiming(buildLeadTiming([lead('2026-03-08T07:59:59Z'),lead('2026-03-08T08:00:00Z')],'2026-03-08','2026-03-08',now));
++  assert.equal(spring.cells[6*24+1],1);assert.equal(spring.cells[6*24+2],0);assert.equal(spring.cells[6*24+3],1);assert.equal(spring.total,2);
++  const fall=selectLeadTiming(buildLeadTiming([lead('2026-11-01T06:30:00Z'),lead('2026-11-01T07:30:00Z')],'2026-11-01','2026-11-01',now));
++  assert.equal(fall.cells[6*24+1],2);assert.equal(fall.total,2);
++});
++test('weekday averages include zero-request dates and omit future calendar dates',()=>{
++  const timing=buildLeadTiming([lead('2026-11-30T18:00:00Z'),lead('2026-12-01T18:00:00Z')],'2026-11-23','2026-12-10',now);
++  assert.deepEqual(timing.dayOccurrences,[2,2,2,2,1,1,1]);assert.equal(timing.includesToday,true);assert.equal(timing.through,'2026-12-03');
++  const data=selectLeadTiming(timing);assert.equal(data.averages[0],.5);assert.equal(data.averages[4],0);
++  const future=buildLeadTiming([],'2026-12-10','2026-12-12',now);assert.ok(selectLeadTiming(future).averages.every(n=>n===null));
++});
++test('source and paid filters intersect; social click IDs do not falsely identify paid leads',()=>{
++  const input=[lead('2026-12-01T18:00:00Z','Facebook'),lead('2026-12-01T18:00:00Z','Facebook',{fbclid:'x',meta_click:true}),
++    lead('2026-12-01T19:00:00Z','Instagram'),lead('2026-12-01T20:00:00Z','Google',{google_click:true}),
++    lead('2026-12-01T21:00:00Z','Website',{})];
++  const timing=buildLeadTiming(input,'2026-12-01','2026-12-01',now);
++  assert.equal(selectLeadTiming(timing).total,5);assert.equal(selectLeadTiming(timing,{channel:'paid'}).total,3);
++  assert.equal(selectLeadTiming(timing,{source:'Facebook',channel:'paid'}).total,1);
++  assert.equal(selectLeadTiming(timing,{source:'Facebook',channel:'other'}).total,1);
++  assert.equal(selectLeadTiming(timing,{source:'No match'}).total,0);
++  assert.equal(selectLeadTiming(timing,{source:'Direct / unknown'}).total,1);
++  assert.equal(isPaidAttribution('{broken'),false);assert.equal(isPaidAttribution({google_click:'false'}),false);
++  assert.equal(isPaidAttribution({utm_medium:' Paid Social '}),true);
++});
++test('heatmap totals reconcile and ties, empty ranges and invalid timestamps stay honest',()=>{
++  const input=[lead('2026-11-30T18:00:00Z'),lead('2026-12-01T18:00:00Z'),lead('2026-12-01T19:00:00Z'),{created_at:null},{created_at:Infinity}];
++  const timing=buildLeadTiming(input,'2026-11-30','2026-12-01',now),data=selectLeadTiming(timing);
++  assert.equal(timing.missingTimestamp,2);assert.equal(data.total,3);
++  assert.equal(data.cells.reduce((a,b)=>a+b,0),3);assert.equal(data.hours.reduce((a,b)=>a+b,0),3);
++  assert.deepEqual(data.peakDays,[1]);assert.deepEqual(data.peakHours,[12]);assert.equal(data.peakCells.length,3);
++  assert.deepEqual(selectLeadTiming(buildLeadTiming([],'2026-12-01','2026-12-01',now)).peakHours,[]);
++});
++test('timing response aggregates timestamps without exposing lead identity or contact data',()=>{
++  const timing=buildLeadTiming([{...lead('2026-12-01T18:00:00Z'),id:'private-id',email:'private@example.test',phone:'private-number'}],'2026-12-01','2026-12-01',now);
++  const encoded=JSON.stringify(timing);assert.doesNotMatch(encoded,/private|created_at|utm_medium/);
++  assert.equal(timing.groups[0].count,1);assert.equal(timing.groups[0].cells.length,168);
++});
++
++test('owner timing API includes historical customer timestamps, excludes tests and preserves access controls',async()=>{
++  const env={DB:localDatabase(),PRIMARY_AGENT_EMAIL:'owner@example.test'},original=global.fetch;
++  try{
++    const {privateKey}=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
++    env.ANALYTICS_REPORT_KEY=JSON.stringify(await crypto.subtle.exportKey('jwk',privateKey));
++    global.fetch=async(_url,options)=>Response.json(JSON.parse(options.body).rpc==='qa_matrix_inputs'?
++      {fromMs:Date.parse('2026-12-01T06:00:00Z'),toMs:Date.parse('2026-12-02T06:00:00Z'),spend:[],funnel:[],overhead:null}:[]);
++    const headers={Origin:'https://test.invalid','Content-Type':'application/json','oai-authenticated-user-email':env.PRIMARY_AGENT_EMAIL,'oai-authenticated-user-id':'owner'};
++    for(let i=0;i<3;i++){
++      const response=await worker.fetch(new Request('https://test.invalid/api/leads',{method:'POST',headers,body:JSON.stringify({
++        idempotency_key:crypto.randomUUID(),first_name:'Timing',last_name:'Test',phone:'2255550123',email:'timing@example.test',zip_code:'70818',
++        insurance_types:['Auto'],other_coverage_types:[],currently_insured:true,consent_accepted:true,sms_consent_accepted:false,utm_source:'facebook',utm_medium:'paid_social',
++      })}),env,{waitUntil:()=>{}});
++      assert.equal(response.status,201,await response.text());
++    }
++    await env.DB.prepare('UPDATE leads SET created_at=?').bind(Date.parse('2026-12-01T18:00:00Z')).run();
++    await env.DB.prepare('UPDATE leads SET test_override=1 WHERE id=(SELECT id FROM leads LIMIT 1)').run();
++    const url='https://test.invalid/api/agent/matrix?start=2026-12-01&end=2026-12-01';
++    assert.equal((await worker.fetch(new Request(url),env,{})).status,401);
++    await env.DB.prepare('INSERT INTO agents VALUES(?,?,?)').bind('second','Second','second@example.test').run();
++    assert.equal((await worker.fetch(new Request(url,{headers:{...headers,'oai-authenticated-user-email':'second@example.test'}}),env,{})).status,403);
++    const response=await worker.fetch(new Request(url,{headers}),env,{});assert.equal(response.status,200);
++    const result=await response.json();assert.equal(result.total.leads,2);
++    const timing=selectLeadTiming(result.timing,{source:'Facebook',channel:'paid'});
++    assert.equal(timing.total,2);assert.equal(timing.cells[24+12],2);assert.equal(result.timing.timezone,'America/Chicago');
++    assert.doesNotMatch(JSON.stringify(result.timing),/timing@example|2255550123/);
++  }finally{global.fetch=original;env.DB.close();}
 +});
 diff --git a/scripts/matrix-charts.test.mjs b/scripts/matrix-charts.test.mjs
 new file mode 100644
@@ -671,6 +764,65 @@ index a6d88a2..9f1d33d 100644
      msg.className='notice';
      msg.textContent=err.message==='Failed to fetch'?'The connection dropped. Your information is still here. Please try again.':err.message;
      msg.focus({preventScroll:true});
+diff --git a/src/lead-timing.mjs b/src/lead-timing.mjs
+new file mode 100644
+index 0000000..13a18d3
+--- /dev/null
++++ b/src/lead-timing.mjs
+@@ -0,0 +1,53 @@
++import { platformSource, isPaidAttribution } from './platform.js';
++
++export const timingDays = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
++export const timingZone = 'America/Chicago';
++const timingClock = new Intl.DateTimeFormat('en-US', { timeZone: timingZone, year:'numeric', month:'2-digit', day:'2-digit', weekday:'long', hour:'2-digit', hourCycle:'h23' });
++function timingParts(ms) {
++  const p = Object.fromEntries(timingClock.formatToParts(ms).map(part => [part.type, part.value]));
++  return { date:p.year+'-'+p.month+'-'+p.day, day:timingDays.indexOf(p.weekday), hour:Number(p.hour) };
++}
++function timingSource(lead) {
++  let tags={}; try { tags=typeof lead.attribution==='string'?JSON.parse(lead.attribution):lead.attribution || {}; } catch {}
++  const tagged=platformSource(tags && typeof tags==='object'?tags:{});
++  if(tagged!=='Direct / unknown' && tagged!=='Meta (unspecified)')return tagged;
++  const source=String(lead.source || '').trim();
++  if(['Other referral','Other campaign','Meta (unspecified)','X / Twitter'].includes(source))return source;
++  const mapped=platformSource({utm_source:source});
++  if(tagged==='Meta (unspecified)' && ['Other campaign','Direct / unknown'].includes(mapped))return tagged;
++  return mapped!=='Other campaign'?mapped:['','Website','Direct / unknown','Unattributed'].includes(source)?'Direct / unknown':'Other / untagged source';
++}
++
++// Only aggregated counts leave the server. Each customer request occupies one local-hour cell.
++export function buildLeadTiming(leads, start, end, now=Date.now()) {
++  const today=timingParts(now).date, through=end<today?end:today;
++  const dayOccurrences=Array(7).fill(0);
++  for(let date=Date.parse(start);date<=Date.parse(through);date+=86400000)dayOccurrences[(new Date(date).getUTCDay()+6)%7]++;
++  const groups=new Map();let missingTimestamp=0;
++  for(const lead of leads){
++    if(typeof lead.created_at!=='number'||!Number.isFinite(lead.created_at)||!Number.isFinite(new Date(lead.created_at).getTime())){missingTimestamp++;continue;}
++    if(lead.created_at>now)continue;
++    const p=timingParts(lead.created_at);
++    if(p.date<start||p.date>through)continue;
++    const source=timingSource(lead),paid=isPaidAttribution(lead.attribution),key=JSON.stringify([source,paid]);
++    if(!groups.has(key))groups.set(key,{source,paid,count:0,cells:Array(168).fill(0)});
++    const group=groups.get(key);group.count++;group.cells[p.day*24+p.hour]++;
++  }
++  return {timezone:timingZone,start,end,through,includesToday:start<=today&&end>=today,dayOccurrences,
++    missingTimestamp,groups:[...groups.values()].sort((a,b)=>a.source.localeCompare(b.source)||Number(b.paid)-Number(a.paid))};
++}
++
++export function selectLeadTiming(timing, {source='',channel='all'}={}) {
++  const cells=Array(168).fill(0),days=Array(7).fill(0),hours=Array(24).fill(0);
++  for(const group of timing.groups){
++    if(source&&group.source!==source || channel==='paid'&&!group.paid || channel==='other'&&group.paid)continue;
++    group.cells.forEach((value,index)=>{cells[index]+=value;days[Math.floor(index/24)]+=value;hours[index%24]+=value;});
++  }
++  const peaks=values=>{const max=Math.max(0,...values);return max>0?values.flatMap((value,index)=>value===max?[index]:[]):[];};
++  return {cells,days,hours,total:days.reduce((a,b)=>a+b,0),
++    averages:days.map((n,d)=>timing.dayOccurrences[d]>0?n/timing.dayOccurrences[d]:null),
++    peakDays:peaks(days),peakHours:peaks(hours),peakCells:peaks(cells)};
++}
++
++export function timingHourLabel(hour) { return (hour%12||12)+' '+(hour<12?'AM':'PM'); }
++export function timingHourRange(hour) { return timingHourLabel(hour)+'–'+timingHourLabel((hour+1)%24); }
 diff --git a/src/louisiana-zips.js b/src/louisiana-zips.js
 index 79b3794..af0d38e 100644
 --- a/src/louisiana-zips.js
@@ -696,10 +848,11 @@ index 79b3794..af0d38e 100644
 +}
 diff --git a/src/matrix-charts.mjs b/src/matrix-charts.mjs
 new file mode 100644
-index 0000000..9058eb6
+index 0000000..49b49ff
 --- /dev/null
 +++ b/src/matrix-charts.mjs
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,128 @@
++import { renderTimingChart } from './timing-chart.mjs';
 +const count = new Intl.NumberFormat('en-US');
 +const currency = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 +const known = value => value != null && Number.isFinite(Number(value));
@@ -825,11 +978,11 @@ index 0000000..9058eb6
 +  choices.forEach(([label], index) => { const button = node('button', label); button.type = 'button'; button.onclick = () => choose(index); toggle.append(button); });
 +  sourceCard.append(caption, toggle, sourceBody); choose(0);
 +  grid.append(card(model.funnel), card(model.outcomes), sourceCard, card(model.finance));
-+  section.append(heading, grid); return section;
++  section.append(heading, renderTimingChart(report.timing, doc), grid); return section;
 +}
 diff --git a/src/matrix-routes.js b/src/matrix-routes.js
 new file mode 100644
-index 0000000..9f25354
+index 0000000..99222fe
 --- /dev/null
 +++ b/src/matrix-routes.js
 @@ -0,0 +1,51 @@
@@ -882,7 +1035,7 @@ index 0000000..9f25354
 +    if(page.length<250)break;
 +  }
 +  const traffic=(await env.DB.prepare('SELECT platform,sum(page_views) views FROM platform_traffic WHERE hour>=? AND hour<? GROUP BY platform ORDER BY views DESC').bind(...bounds).all()).results;
-+  return json({...buildOwnerMatrix(leads,values,inputs.spend,inputs.funnel,traffic,inputs.overhead),meta:inputs.meta});
++  return json({...buildOwnerMatrix(leads,values,inputs.spend,inputs.funnel,traffic,inputs.overhead),meta:inputs.meta,timing:buildLeadTiming(leads,start,end)});
 +}
 diff --git a/src/matrix-rpc.mjs b/src/matrix-rpc.mjs
 new file mode 100644
@@ -907,11 +1060,11 @@ index 0000000..6723572
 +}
 diff --git a/src/matrix.mjs b/src/matrix.mjs
 new file mode 100644
-index 0000000..732a7e3
+index 0000000..2a96ec8
 --- /dev/null
 +++ b/src/matrix.mjs
 @@ -0,0 +1,71 @@
-+import { platformSource } from './platform.js';
++import { platformSource, isPaidAttribution } from './platform.js';
 +
 +export function matrixPlatform(value) {
 +  const source = String(value || '').trim().toLowerCase().replace(/[ _-]+ads$/, '');
@@ -969,8 +1122,8 @@ index 0000000..732a7e3
 +  for(const entry of spend){
 +    const channel=normalize(entry.platform), campaign=normalize(entry.campaign_name);
 +    const matched=leads.filter(lead=>{
-+      const tags=JSON.parse(lead.attribution || '{}'), source=normalize(matrixPlatform(lead.source));
-+      const paid=tags.google_click || /^(cpc|ppc|cpm|display|paid|paid[-_ ]?(social|search|media))$/i.test((tags.utm_medium || '').trim());
++      const source=normalize(matrixPlatform(lead.source));
++      const paid=isPaidAttribution(lead.attribution);
 +      const sameName=normalize(lead.campaign)===campaign;
 +      const uniqueName=spend.filter(x=>normalize(x.platform)===channel && normalize(x.campaign_name)===campaign).length===1;
 +      const match=entry.campaign_id && String(lead.campaign)===entry.campaign_id || sameName && uniqueName;
@@ -982,8 +1135,24 @@ index 0000000..732a7e3
 +    traffic,spend,funnel,ad,cpl:ratio(ad,total.leads),qualifiedCpl:ratio(ad,total.qualified),gross,costs,afterAds,
 +    overhead,contribution,profit:contribution!=null && overhead!=null?contribution-overhead:null};
 +}
+diff --git a/src/platform.js b/src/platform.js
+index 3732832..3e117f5 100644
+--- a/src/platform.js
++++ b/src/platform.js
+@@ -1,4 +1,11 @@
+ // Shared attribution rules. Never infer Facebook vs Instagram from fbclid alone.
++export function isPaidAttribution(attribution) {
++  let tags = attribution;
++  if (typeof tags === 'string') { try { tags = JSON.parse(tags); } catch { return false; } }
++  if (!tags || typeof tags !== 'object' || Array.isArray(tags)) return false;
++  return tags.google_click === true || /^(cpc|ppc|cpm|display|paid|paid[-_ ]?(social|search|media))$/i.test(String(tags.utm_medium || '').trim());
++}
++
+ export function platformSource(data = {}) {
+   const source = String(data.utm_source || '').trim().toLowerCase();
+   const aliases = { facebook: 'Facebook', fb: 'Facebook', instagram: 'Instagram', ig: 'Instagram',
 diff --git a/src/portal.html b/src/portal.html
-index 8e57fc5..a1554f2 100644
+index 8e57fc5..66ad6b6 100644
 --- a/src/portal.html
 +++ b/src/portal.html
 @@ -15,14 +15,15 @@
@@ -1005,17 +1174,20 @@ index 8e57fc5..a1554f2 100644
  .status-select option { background-color: white; color: var(--ink); }
  .status {
    display: inline-block;
-@@ -37,6 +38,9 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+@@ -37,6 +38,12 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
  @media(max-width:1250px){.metrics{grid-template-columns:repeat(4,minmax(0,1fr))}.toolbar{grid-template-columns:minmax(210px,2fr) repeat(2,1fr)}.nav-links{margin-left:15px;gap:15px}.visual-grid{grid-template-columns:1.4fr 1fr}.visual-grid .aging{grid-column:1/-1}.age-list{grid-template-columns:repeat(3,1fr)}.age-row{border-right:1px solid var(--line);padding-right:15px}.age-footer{margin-top:14px}.workspace-tag{display:none}}
  @media(max-width:800px){.top .nav{padding:12px 20px;flex-wrap:wrap;gap:14px}.nav-links{order:3;width:100%;margin:0}.wrap{padding:22px 20px}.overview{align-items:start;flex-direction:column}.overview-controls{flex-wrap:wrap}.updated{text-align:left}.visual-grid,.reports-grid,.detail-columns{grid-template-columns:1fr}.visual-grid .aging{grid-column:auto}.age-list{grid-template-columns:1fr}.age-row{border:0}.toolbar{grid-template-columns:1fr 1fr}.toolbar>label:first-child{grid-column:1/-1}.filter-secondary{flex-wrap:wrap}.filter-secondary .filter-hint{margin-left:0}.detail{padding:18px}.panel{padding:16px}.metrics{gap:8px}.metric{padding:12px}.metric strong{font-size:25px}.detail-columns{gap:12px}}
  @media(max-width:500px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.brand{font-size:19px}.nav>a:last-child{font-size:12px}.wrap{padding:20px 14px}.overview-controls{gap:8px}.period{min-width:140px}input,select,textarea{font-size:16px}button,.small{min-height:44px}.contact-fields{grid-template-columns:1fr}.contact-fields .wide{grid-column:auto}dialog{width:calc(100% - 16px);max-height:calc(100% - 16px)}.contact div{align-items:start}.updates li{flex-wrap:wrap}.chart{gap:4px}.chart-column small{font-size:8px}}
 +.matrix-charts{margin:24px 0;font-size:16px}.matrix-charts>.heading{margin-bottom:14px}.matrix-charts>.heading h3{font-size:20px;margin:0}.matrix-chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.matrix-chart-card{margin:0;padding:24px;border:1px solid var(--line);border-radius:12px;background:#fafcfd;min-width:0}.matrix-chart-card h3{font-size:18px;line-height:1.3;margin:0 0 18px}.matrix-chart-headline{font-size:30px;font-weight:800;letter-spacing:-.7px;line-height:1.2;margin:0 0 5px;font-variant-numeric:tabular-nums}.matrix-chart-caption{font-size:14px;color:var(--muted);margin:0 0 22px}.matrix-chart-note{font-size:14px;color:var(--muted);line-height:1.5;margin:18px 0 0}.heading>.matrix-chart-note{margin:0}.matrix-bars{list-style:none;margin:0;padding:0;display:grid;gap:15px}.matrix-bar-heading{display:flex;justify-content:space-between;align-items:baseline;gap:12px;font-size:14px;margin-bottom:6px;overflow-wrap:anywhere}.matrix-bar-heading>span{min-width:0}.matrix-bar-heading strong{font-size:14px;font-weight:650;font-variant-numeric:tabular-nums;flex-shrink:0}.matrix-bar-track{position:relative;height:14px;background:#e8eef2;border-radius:3px}.matrix-bar-track:before{content:'';position:absolute;left:var(--chart-zero);top:-3px;bottom:-3px;width:1px;background:#8c9dab}.matrix-bar-fill{position:absolute;height:100%;background:var(--navy);border-radius:3px}.matrix-bar-fill[data-tone='mint']{background:#39caa5}.matrix-bar-fill[data-tone='contacted']{background:#fff000;box-shadow:inset 0 0 0 1px #9a8500}.matrix-bar-fill[data-tone='quoted']{background:#7c3aed}.matrix-bar-fill[data-tone='sold']{background:#22e65f;box-shadow:inset 0 0 0 1px #13943b}.matrix-bar-fill[data-tone='muted']{background:#8298a8}.matrix-bar-fill[data-tone='profit']{background:#08745b}.matrix-bar-fill[data-tone='loss']{background:#c62c40}.matrix-bar-zero{position:absolute;width:6px;height:6px;top:4px;left:var(--chart-zero);transform:translateX(-50%);border-radius:50%;background:#586d7d}.matrix-bar-missing{background:transparent;border:1px dashed #bacbd4}.matrix-bar-missing:before{display:none}.matrix-axis{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-top:10px;font-variant-numeric:tabular-nums}.matrix-chart-toggle{display:inline-flex;gap:4px;padding:4px;border:1px solid var(--line);border-radius:9px;background:white;margin:0 0 18px}.matrix-chart-toggle button{font-size:14px;min-height:40px;border:0;background:transparent}.matrix-chart-toggle button[aria-pressed='true']{background:var(--navy);color:white}.matrix-chart-empty{color:var(--muted);padding:20px 0;font-size:16px}.matrix-figures{margin:24px 0}.matrix-figures>summary{font-size:16px;font-weight:700;cursor:pointer;padding:12px 0}.matrix-figures .report{font-size:14px}.matrix-figures .report th,.matrix-figures .sub{font-size:14px}
 +@media(max-width:850px){.matrix-chart-grid{grid-template-columns:1fr}.matrix-chart-card{padding:18px}.matrix-chart-headline{font-size:26px}}
 +@media(max-width:420px){.matrix-chart-card{padding:14px}.matrix-bar-heading{flex-wrap:wrap;gap:2px 10px}.matrix-bar-heading strong{margin-left:auto}}
++.timing-panel{padding:24px;margin-bottom:24px;border:1px solid var(--line);border-radius:12px;background:#fafcfd;font-size:16px;min-width:0}.timing-panel h3{font-size:20px;margin:0 0 6px}.timing-subtitle{color:var(--muted);font-size:14px;margin:0 0 18px}.timing-controls{display:flex;flex-wrap:wrap;gap:14px}.timing-controls label{font-size:14px;min-width:210px;max-width:100%}.timing-controls select{font-size:16px;min-height:44px;max-width:100%}.timing-filter-status{font-size:14px;color:var(--muted);margin:18px 0}.timing-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:18px 0 24px}.timing-stats>div{background:white;border:1px solid var(--line);border-radius:9px;padding:16px;min-width:0}.timing-stats span{font-size:14px;color:var(--muted);display:block}.timing-stats strong{font-size:24px;line-height:1.3;display:block;margin:7px 0;overflow-wrap:anywhere}.timing-stats small{font-size:13px;color:var(--muted);display:block}.timing-breakdowns{display:grid;grid-template-columns:minmax(260px,.85fr) minmax(0,1.6fr);gap:20px;margin-bottom:24px}.timing-breakdowns figure{margin:0;min-width:0;background:white;border:1px solid var(--line);border-radius:9px;padding:16px}.timing-breakdowns figcaption{font-size:16px;font-weight:700;margin-bottom:12px}.timing-columns{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;margin:0;padding:10px 0 5px;list-style:none;text-align:center;font-variant-numeric:tabular-nums}.timing-columns strong{display:block;font-size:13px;font-weight:600}.timing-column-track{height:120px;display:flex;align-items:flex-end;justify-content:center;border-bottom:1px solid #b9c8d2}.timing-column-fill{display:block;width:80%;max-width:30px;background:#15856e;border-radius:3px 3px 0 0}.timing-column-label{display:block;font-size:13px;padding-top:8px}.timing-hour-columns{grid-template-columns:repeat(24,minmax(0,1fr));min-width:900px;gap:5px}.timing-hour-columns .timing-column-fill{background:#203b5e}.timing-scroll{overflow-x:auto;max-width:100%;border-radius:6px}.timing-scroll:focus-visible{outline:3px solid #13ae89;outline-offset:3px}.timing-heatmap{width:100%;min-width:1240px;table-layout:fixed;border-spacing:3px;font-size:14px;text-align:center;font-variant-numeric:tabular-nums}.timing-heatmap caption{text-align:left;font-size:16px;font-weight:700;margin:0 0 14px}.timing-heatmap th{font-size:13px;font-weight:650;color:var(--muted);padding:6px 0}.timing-heatmap th:first-child{width:60px;text-align:left}.timing-heatmap th:last-child{width:88px}.timing-heatmap th:nth-last-child(2){width:62px}.timing-heatmap td{height:38px;padding:5px 2px;border-radius:4px;color:var(--ink)}.timing-heatmap td:nth-last-child(-n+2),.timing-heatmap tfoot td{font-weight:700;background:white}.timing-legend{display:flex;align-items:center;flex-wrap:wrap;gap:7px;margin-top:12px;font-size:13px;color:var(--muted)}.timing-legend i{width:22px;height:16px;border-radius:3px;display:block}.timing-panel [data-level='0']{background:#edf2f5;color:#697d8b}.timing-panel [data-level='1']{background:#d6f7ec}.timing-panel [data-level='2']{background:#93e7d0}.timing-panel [data-level='3']{background:#2eaf90;color:#092c25}.timing-panel [data-level='4']{background:#0b6253;color:white}
++@media(max-width:850px){.timing-panel{padding:18px}.timing-breakdowns{grid-template-columns:1fr}.timing-stats{grid-template-columns:1fr}.timing-stats strong{font-size:23px}}
++@media(max-width:420px){.timing-panel{padding:14px}.timing-controls{display:grid;grid-template-columns:minmax(0,1fr)}.timing-controls label{min-width:0}.timing-breakdowns figure{padding:10px}.timing-columns{gap:4px}.timing-column-label{font-size:12px}}
  </style>
  </head>
  <body>
-@@ -87,13 +91,28 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+@@ -87,13 +94,28 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
  <div class="page-controls"><p class="message" id="listMessage" role="status">Loading requests…</p><div class="pager" id="pager" hidden><button type="button" id="previous">Previous</button><button type="button" id="next">Next</button></div></div>
  </section>
  <section id="reports" aria-labelledby="reports-title"><div class="heading" style="margin:28px 0 14px"><div><p class="eyebrow">Know what performs</p><h2 id="reports-title">Performance reports</h2></div><span class="sub">Selected period + data view · independent of inbox filters</span></div>
@@ -1045,7 +1217,7 @@ index 8e57fc5..a1554f2 100644
  </div></section>
  <details class="panel definitions"><summary>How these metrics are calculated</summary><ul><li>Dashboard metrics use your assigned leads received in the selected rolling period. Search, status and other inbox filters apply only to the lead table and its export.</li><li>Quoted or sold combines the current Quoted and Sold statuses. Sold conversion is currently Sold divided by all leads in the period. These are current outcomes, not a historical funnel or sales booked during the period.</li><li>First status update averages elapsed time from submission to the first recorded status change. It does not measure actual calls, replies or time to customer contact.</li><li>Open lead age is time since receipt. The attention queue flags New requests older than 24 hours and open requests with no recorded update for 7 days.</li><li>Customer leads excludes the established QA test sources qa-private-test and qa-email-test. Use Test submissions to inspect those requests.</li><li>Daily volume uses UTC calendar days. Other displayed dates use America/Chicago. Period comparison uses the immediately preceding window of equal length.</li></ul></details>
  <p class="footer-note" id="datasetNote"></p>
-@@ -122,7 +141,10 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+@@ -122,7 +144,10 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
        <label>Agent notes<textarea id="notes" maxlength="4000" placeholder="Add a follow-up note"></textarea></label>
  </div>
  <div class="edit-controls"><button type="submit" class="primary" id="saveLead">Save changes</button><p class="message" id="detailMessage" role="status"></p></div>
@@ -1311,6 +1483,94 @@ index 142830d..5903b57 100644
  const TURNSTILE_ACTION = 'quote_request';
  const TURNSTILE_ENDPOINT = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
  function publicFormConfig(env, url) {
+diff --git a/src/timing-chart.mjs b/src/timing-chart.mjs
+new file mode 100644
+index 0000000..f2187be
+--- /dev/null
++++ b/src/timing-chart.mjs
+@@ -0,0 +1,82 @@
++import { timingDays, timingHourLabel, timingHourRange, selectLeadTiming } from './lead-timing.mjs';
++
++export function renderTimingChart(timing, doc=document) {
++  const node=(tag,text,cls)=>{const e=doc.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e;};
++  const section=node('section',null,'timing-panel');
++  section.append(node('h3','When quote requests arrive'),node('p','Day of week and hour received · Central Time (America/Chicago)','timing-subtitle'));
++  if(!timing){section.append(node('p','Timing data is unavailable. Run the report again.'));return section;}
++  const controls=node('div',null,'timing-controls');
++  const sourceLabel=node('label','Source'),source=node('select');source.setAttribute('aria-label','Timing source');
++  const channelLabel=node('label','Attribution'),channel=node('select');channel.setAttribute('aria-label','Timing attribution');
++  const option=(select,value,label)=>{const e=node('option',label);e.value=value;select.append(e);};
++  option(source,'','All sources');
++  [...new Set(timing.groups.map(g=>g.source))].sort().forEach(name=>option(source,name,name));
++  [['all','All customer requests'],['paid','Paid-tagged requests'],['other','Other / untagged requests']].forEach(([value,label])=>option(channel,value,label));
++  sourceLabel.append(source);channelLabel.append(channel);controls.append(sourceLabel,channelLabel);
++  const status=node('p',null,'timing-filter-status');status.setAttribute('role','status');
++  const body=node('div');
++  section.append(controls,node('p','These filters apply only to the timing charts. Paid-tagged means a paid UTM medium or recognized Google ad-click attribution; Facebook or Instagram alone does not prove an ad generated the request.','matrix-chart-note'),status,body);
++  const n=value=>value.toLocaleString('en-US');
++  const requests=value=>n(value)+(value===1?' request':' requests');
++  const scrollWrap=(child,label)=>{const wrap=node('div',null,'timing-scroll');wrap.tabIndex=0;wrap.setAttribute('role','region');wrap.setAttribute('aria-label',label);wrap.append(child);return wrap;};
++  function columns(values,labels,hourly){
++    const chart=node('ul',null,'timing-columns'+(hourly?' timing-hour-columns':'')),max=Math.max(1,...values);
++    values.forEach((value,i)=>{
++      const li=node('li'),label=hourly?timingHourRange(i):timingDays[i];
++      li.setAttribute('aria-label',label+': '+n(value)+' requests');li.title=label+': '+n(value)+' requests';
++      const valueLabel=node('strong',n(value)),track=node('div',null,'timing-column-track'),bar=node('span',null,'timing-column-fill');
++      bar.style.height=100*value/max+'%';track.append(bar);
++      const caption=node('span',labels[i],'timing-column-label');
++      for(const child of [valueLabel,track,caption])child.setAttribute('aria-hidden','true');
++      li.append(valueLabel,track,caption);chart.append(li);
++    });return chart;
++  }
++  function render(){
++    const selected=selectLeadTiming(timing,{source:source.value,channel:channel.value});
++    const label=channel.selectedOptions[0].textContent.toLowerCase();
++    status.textContent=n(selected.total)+' '+label+' · '+(source.value||'all sources')+' · '+timing.start+' through '+timing.end;
++    body.replaceChildren();
++    if(!selected.total){body.append(node('p','No quote requests match these timing filters. Broaden the date range or choose All customer requests.','matrix-chart-empty'));}
++    const stats=node('div',null,'timing-stats');
++    const peakLabel=(indices,kind)=>!indices.length?'No requests':indices.length===1?(kind==='day'?timingDays[indices[0]]:timingHourRange(indices[0])):
++      kind==='day'?indices.map(i=>timingDays[i].slice(0,3)).join(', ')+' (tied)':indices.length<=3?indices.map(timingHourLabel).join(', ')+' (tied)':indices.length+' hours tied';
++    const stat=(title,value,note)=>{const box=node('div');box.append(node('span',title),node('strong',value),node('small',note));return box;};
++    stats.append(stat('Quote requests',n(selected.total),'Customer submissions; tests excluded'),
++      stat('Busiest weekday',peakLabel(selected.peakDays,'day'),selected.total?requests(Math.max(...selected.days))+' · based on totals':'No activity in this selection'),
++      stat('Busiest clock hour',peakLabel(selected.peakHours,'hour'),selected.total?requests(Math.max(...selected.hours))+' across all selected dates':'No activity in this selection'));
++    const charts=node('div',null,'timing-breakdowns');
++    const daily=node('figure'),hourly=node('figure');
++    daily.append(node('figcaption','Requests by weekday'),columns(selected.days,timingDays.map(d=>d.slice(0,3)),false));
++    hourly.append(node('figcaption','Requests by hour'),scrollWrap(columns(selected.hours,Array.from({length:24},(_,h)=>timingHourLabel(h).replace(' ','')),true),'Hourly quote request chart; scroll to see all 24 hours'));
++    charts.append(daily,hourly);
++    const table=node('table',null,'timing-heatmap');
++    table.append(node('caption','Weekday × hour received — each cell is a one-hour window in Central Time'));
++    const header=table.createTHead().insertRow();
++    const th=(row,text,scope)=>{const cell=node('th',text);cell.scope=scope;row.append(cell);return cell;};
++    th(header,'Day','col');for(let hour=0;hour<24;hour++)th(header,timingHourLabel(hour).replace(' ',''),'col');
++    th(header,'Total','col');th(header,'Avg / day¹','col');
++    const tbody=table.createTBody(),maximum=Math.max(0,...selected.cells);
++    timingDays.forEach((day,d)=>{
++      const tr=tbody.insertRow();th(tr,day.slice(0,3),'row').title=day;
++      for(let hour=0;hour<24;hour++){
++        const value=selected.cells[d*24+hour],cell=tr.insertCell();
++        cell.textContent=n(value);cell.dataset.level=value===0?'0':String(Math.ceil(4*value/maximum));
++        cell.title=day+', '+timingHourRange(hour)+' Central: '+n(value)+' requests';
++      }
++      tr.insertCell().textContent=n(selected.days[d]);
++      const avg=tr.insertCell();avg.textContent=selected.averages[d]===null?'—':selected.averages[d].toFixed(2);
++      avg.title=n(selected.days[d])+' requests / '+timing.dayOccurrences[d]+' '+day+' dates in the range';
++    });
++    const foot=table.createTFoot().insertRow();th(foot,'Total','row');
++    selected.hours.forEach(value=>{foot.insertCell().textContent=n(value);});foot.insertCell().textContent=n(selected.total);foot.insertCell().textContent='';
++    const legend=node('div',null,'timing-legend');legend.append(node('span','Fewer requests'));
++    for(let level=0;level<=4;level++){const swatch=node('i');swatch.dataset.level=level;swatch.setAttribute('aria-hidden','true');legend.append(swatch);}
++    legend.append(node('span','More requests · max '+maximum+' per cell'));
++    const notes='¹ Average divides each weekday’s total by the number of that weekday’s calendar dates in the range (including days with zero requests). Future dates are excluded.'+
++      (timing.includesToday?' Today is still partial.':'')+' Daylight saving time is handled automatically; repeated fall-back hours are combined. Swipe or scroll horizontally to see every hour.';
++    body.append(stats,charts,scrollWrap(table,'Quote requests by weekday and hour; scroll for all hours'),legend,node('p',notes,'matrix-chart-note'));
++    if(timing.missingTimestamp)body.append(node('p',n(timing.missingTimestamp)+' requests lack a valid received timestamp and are excluded from timing charts.','matrix-chart-note'));
++    body.append(node('p','Use this to spot busy submission periods. More requests can reflect more ad delivery; this report does not measure hourly ad spend, hourly CPL or the most profitable schedule. Small samples and the delay between an ad click and a submission can affect the pattern.','matrix-chart-note'));
++  }
++  source.onchange=render;channel.onchange=render;render();return section;
++}
 diff --git a/src/validate-event.mjs b/src/validate-event.mjs
 new file mode 100644
 index 0000000..92aa697
