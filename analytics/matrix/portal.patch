@@ -1,5 +1,5 @@
 diff --git a/scripts/build.mjs b/scripts/build.mjs
-index bb555a2..718a3d8 100644
+index bb555a2..61c6038 100644
 --- a/scripts/build.mjs
 +++ b/scripts/build.mjs
 @@ -3,6 +3,9 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -12,7 +12,15 @@ index bb555a2..718a3d8 100644
    ['/', 'funnel.html', 'text/html'],
    ['/agent', 'portal.html', 'text/html'],
    ['/agent-signin', 'agent-signin.html', 'text/html'],
-@@ -23,12 +26,16 @@ await mkdir(new URL('dist/server/', root), { recursive: true });
+@@ -13,6 +16,7 @@ for (const [route, file, type] of [
+   ['/analytics.js', 'analytics.js', 'text/javascript'],
+   ['/funnel.js', 'funnel.js', 'text/javascript'],
+   ['/portal.js', 'portal.js', 'text/javascript'],
++  ['/matrix-charts.mjs', 'matrix-charts.mjs', 'text/javascript'],
+   ['/request.js', 'request.js', 'text/javascript'],
+   ['/verification.js', 'verification.js', 'text/javascript'],
+ ]) {
+@@ -23,12 +27,16 @@ await mkdir(new URL('dist/server/', root), { recursive: true });
  await mkdir(new URL('dist/.openai/', root), { recursive: true });
  await copyFile(new URL('.openai/hosting.json', root), new URL('dist/.openai/hosting.json', root));
  const portalAuthSource = await readFile(new URL('src/portal-auth.js', root), 'utf8');
@@ -31,6 +39,25 @@ index bb555a2..718a3d8 100644
  await writeFile(new URL('dist/server/index.js', root), 'const assets = ' + JSON.stringify(assets) + ';\n'
 -  + 'const emailLogoBase64 = ' + JSON.stringify(emailLogoBase64) + ';\n' + emailSource + '\n' + publicFormSource + '\n' + portalAuthSource + '\n' + zipSource + '\n' + smsSource + '\n' + platformSourceCode + '\n' + source);
 +  + 'const emailLogoBase64 = ' + JSON.stringify(emailLogoBase64) + ';\n' + emailSource + '\n' + matrixCode + '\n' + publicFormSource + '\n' + portalAuthSource + '\n' + zipSource + '\n' + smsSource + '\n' + platformSourceCode + '\n' + source);
+diff --git a/scripts/chart-preview.mjs b/scripts/chart-preview.mjs
+new file mode 100644
+index 0000000..013e572
+--- /dev/null
++++ b/scripts/chart-preview.mjs
+@@ -0,0 +1,13 @@
++// Local visual fixtures only. Never bundled into the production Worker.
++import { buildOwnerMatrix } from '../src/matrix.mjs';
++export function chartPreviewReport(scenario, start, end) {
++  if (scenario === 'empty' || start > '2026-12-01' || end < '2026-12-01') return buildOwnerMatrix([],[],[],[],[]);
++  const sources=['Facebook','Google','Instagram','Direct / unknown','Bing','Email','A very long referral source that must wrap safely','YouTube'];
++  const leads=Array.from({length:20},(_,i)=>({id:String(i),source:sources[i%sources.length],agent:i<10?'Agency A':'Agency B',
++    contacted:i<18,quoted:i<16,sold:i<6||i===10||i===11}));
++  const values=leads.map(lead=>({lead_id:lead.id,revenue:50,direct_cost:2,quality:'qualified'}));
++  const funnel=[{source:'Facebook',device:'mobile',views:120,starts:40,coverage:30,insurance:25,attempts:22,confirmations:20,errors:3}];
++  return buildOwnerMatrix(leads,scenario==='missing'?values.slice(1):values,
++    [{platform:'Meta',campaign_name:'Preview only',spend:scenario==='loss'?1400:scenario==='missing'?0:400}],funnel,
++    sources.map((platform,i)=>({platform,views:80-i*10})),scenario==='missing'?null:60);
++}
 diff --git a/scripts/funnel-tracking.test.mjs b/scripts/funnel-tracking.test.mjs
 new file mode 100644
 index 0000000..d15581f
@@ -106,6 +133,84 @@ index 0000000..d15581f
 +
 +test('unreadable privacy preferences fail closed without breaking the form', () => {
 + const f=fixture({storageError:true}); f.form.dispatchEvent(new Event('input')); f.signal('submit_attempt'); assert.equal(f.sent.length,0);
++});
+diff --git a/scripts/matrix-charts.test.mjs b/scripts/matrix-charts.test.mjs
+new file mode 100644
+index 0000000..8f9e73d
+--- /dev/null
++++ b/scripts/matrix-charts.test.mjs
+@@ -0,0 +1,72 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { buildOwnerMatrix } from '../src/matrix.mjs';
++import { buildMatrixCharts, barGeometry, sourceSeries } from '../src/matrix-charts.mjs';
++
++const leads = Array.from({length:20}, (_,i) => ({id:String(i),contacted:i<18,quoted:i<16,
++  sold:i<6 || i===10 || i===11,source:i<12?'Facebook':'Google',agent:i<10?'A':'B'}));
++const values = leads.map(lead => ({lead_id:lead.id,revenue:50,direct_cost:2}));
++const funnel = [{views:120,starts:40,coverage:30,insurance:25,attempts:22,confirmations:20,errors:3}];
++const report = (entries=values,ad=400,overhead=60) => buildOwnerMatrix(leads,entries,
++  [{platform:'Meta',campaign_name:'Bundle',spend:ad}],funnel,[{platform:'Facebook',views:120}],overhead);
++
++test('charts reconcile to report amounts, milestone denominators and overlapping funnel errors', () => {
++  const charts = buildMatrixCharts(report());
++  assert.deepEqual(charts.finance.rows.map(row=>row.value),[1000,400,40,60,500]);
++  assert.deepEqual(charts.outcomes.rows.map(row=>row.value),[20,18,16,8]);
++  assert.equal(charts.outcomes.headline,'40.0%');
++  assert.equal(charts.outcomes.rows[2].detail,'80.0%');
++  assert.equal(charts.funnel.headline,'16.7%');
++  assert.equal(charts.funnel.rows.length,6); // Errors overlap stages, never a seventh drop-off.
++  assert.match(charts.funnel.note,/3 visits had a submission error/);
++  assert.equal(charts.sourceLeads.total,20);
++  assert.equal(charts.traffic.total,120);
++});
++
++test('missing revenue and costs stay unknown, while verified zero ad spend remains zero', () => {
++  const charts = buildMatrixCharts(report(values.slice(1),0,null));
++  assert.deepEqual(charts.finance.rows.map(row=>row.value),[null,0,null,null,null]);
++  assert.equal(charts.finance.headline,'Incomplete records');
++  assert.equal(charts.finance.rows[0].unknown,'Incomplete');
++  assert.equal(charts.finance.rows[4].unknown,'Needs complete records');
++  assert.match(charts.finance.note,/19 of 20 leads have revenue; 19 have direct costs/);
++  const scale=barGeometry(charts.finance.rows);
++  assert.equal(scale.rows[0].value,null);
++  assert.equal(scale.rows[1].value,0);
++  assert.ok(scale.rows.every(row=>row.width===0 && Number.isFinite(row.left)));
++});
++
++test('loss bars start left of zero and positive amounts use the same linear dollar scale', () => {
++  const finance=buildMatrixCharts(report(values,1400)).finance;
++  assert.equal(finance.rows[4].value,-500);
++  assert.equal(finance.rows[4].tone,'loss');
++  const scale=barGeometry(finance.rows);
++  assert.deepEqual([scale.min,scale.max],[-500,1400]);
++  assert.equal(scale.rows[4].left,0);
++  assert.equal(scale.rows[4].width,scale.zero);
++  assert.equal(scale.rows[1].left,scale.zero);
++  assert.ok(Math.abs(scale.rows[1].width/scale.rows[4].width-2.8)<1e-12);
++  assert.ok(scale.rows.every(row=>row.left>=0 && row.left+row.width<=100.000001));
++});
++
++test('empty reports have no invented conversion percentages or nonfinite bars', () => {
++  const charts=buildMatrixCharts(buildOwnerMatrix([],[],[],[],[]));
++  assert.equal(charts.funnel.headline,'No measured visits');
++  assert.equal(charts.outcomes.headline,'No customer leads');
++  assert.ok(charts.funnel.rows.every(row=>row.detail===null));
++  assert.ok(barGeometry(charts.funnel.rows).rows.every(row=>row.width===0));
++  assert.equal(charts.traffic.total,0);
++});
++
++test('source grouping retains all counts, ranks deterministically and does not mutate reports', () => {
++  const rows=Array.from({length:9},(_,i)=>({name:'Source '+i,leads:i+1}));
++  rows.push({name:'Source 8',leads:1});
++  const before=JSON.stringify(rows), series=sourceSeries(rows,'name','leads');
++  assert.equal(series.total,46);
++  assert.equal(series.rows.length,6);
++  assert.equal(series.rows[0].label,'Source 8');
++  assert.equal(series.rows[0].value,10);
++  assert.equal(series.rows.at(-1).value,10);
++  assert.equal(series.rows.reduce((sum,row)=>sum+row.value,0),46);
++  assert.equal(JSON.stringify(rows),before);
 +});
 diff --git a/scripts/matrix.test.mjs b/scripts/matrix.test.mjs
 new file mode 100644
@@ -264,6 +369,36 @@ index 0000000..201ea45
 + const r=buildOwnerMatrix(leads,[],spend,[],[]);
 + assert.equal(r.ad,50);assert.deepEqual(r.spend.map(x=>x.paidLeads),[1,0]);assert.equal(r.spend[0].paidCpl,20);
 +});
+diff --git a/scripts/preview.mjs b/scripts/preview.mjs
+index 151e239..9376651 100644
+--- a/scripts/preview.mjs
++++ b/scripts/preview.mjs
+@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
+ import { localDatabase } from './sqlite.mjs';
+ import { readFileSync } from 'node:fs';
+ import { customerConfirmation } from '../src/email.js';
++import { chartPreviewReport } from './chart-preview.mjs';
+ 
+ execFileSync(process.execPath, ['scripts/build.mjs']);
+ const { default: worker } = await import('../dist/server/index.js');
+@@ -26,10 +27,16 @@ globalThis.fetch = async (url, options) => {
+ createServer(async (incoming, outgoing) => {
+   const localUrl = new URL(incoming.url, 'http://' + incoming.headers.host);
+   if (localUrl.pathname === '/preview-mode') {
+-    const mode = localUrl.searchParams.get('mode') === 'guest' ? 'guest' : 'agent';
++    const chosen = localUrl.searchParams.get('mode');
++    const mode = ['guest','charts','missing','loss','empty'].includes(chosen) ? chosen : 'agent';
+     outgoing.writeHead(302, { 'Set-Cookie': 'qa-preview-mode=' + mode + '; Path=/; HttpOnly; SameSite=Lax',
+       Location: mode === 'guest' ? '/' : '/agent' }); outgoing.end(); return;
+   }
++  const chartMode=/(?:^|;\s*)qa-preview-mode=(charts|missing|loss|empty)(?:;|$)/.exec(incoming.headers.cookie || '')?.[1];
++  if(chartMode && localUrl.pathname === '/api/agent/matrix' && incoming.method === 'GET'){
++    outgoing.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});
++    outgoing.end(JSON.stringify(chartPreviewReport(chartMode,localUrl.searchParams.get('start'),localUrl.searchParams.get('end'))));return;
++  }
+   if (localUrl.pathname === '/preview-turnstile.js') {
+     outgoing.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
+     outgoing.end(`window.turnstile = { render(element, options) {
 diff --git a/scripts/site.test.mjs b/scripts/site.test.mjs
 index 92e1040..4ee9d7f 100644
 --- a/scripts/site.test.mjs
@@ -559,6 +694,139 @@ index 79b3794..af0d38e 100644
 +  if (!/^(700|701|70[3-8]|71[0-4])[0-9]{2}$/.test(zip)) return { valid: false, message: 'We currently serve Louisiana only. Please enter a Louisiana ZIP code.' };
 +  return { valid: false, message: 'ZIP code not found. Please check your Louisiana ZIP code.' };
 +}
+diff --git a/src/matrix-charts.mjs b/src/matrix-charts.mjs
+new file mode 100644
+index 0000000..9058eb6
+--- /dev/null
++++ b/src/matrix-charts.mjs
+@@ -0,0 +1,127 @@
++const count = new Intl.NumberFormat('en-US');
++const currency = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
++const known = value => value != null && Number.isFinite(Number(value));
++const number = value => known(value) ? Number(value) : null;
++const share = (value, total) => total > 0 ? (100 * value / total).toFixed(1) + '%' : null;
++const sum = (rows, key) => rows.reduce((total, row) => total + Number(row[key] || 0), 0);
++
++// Keep all sources in the total, even when only the largest five are drawn.
++export function sourceSeries(rows, nameKey, countKey) {
++  const grouped = new Map();
++  for (const row of rows) {
++    const name = String(row[nameKey] || 'Direct / unknown');
++    grouped.set(name, (grouped.get(name) || 0) + Number(row[countKey] || 0));
++  }
++  const sorted = [...grouped].map(([label, value]) => ({ label, value, tone: 'navy' }))
++    .sort((a, b) => b.value - a.value || a.label.localeCompare(b.label));
++  const total = sum(sorted, 'value');
++  const visible = sorted.length > 6 ? [...sorted.slice(0, 5), {
++    label: 'Remaining sources (' + (sorted.length - 5) + ')', value: sum(sorted.slice(5), 'value'), tone: 'muted',
++  }] : sorted;
++  return { total, rows: visible.map(row => ({ ...row, detail: share(row.value, total) })) };
++}
++
++// One shared linear scale; null is unknown, zero has no bar, losses extend left.
++export function barGeometry(rows) {
++  const values = rows.map(row => number(row.value)).filter(value => value !== null);
++  const min = Math.min(0, ...values), max = Math.max(0, ...values), span = max - min || 1;
++  const zero = -100 * min / span;
++  return { min, max, zero, rows: rows.map(row => {
++    const value = number(row.value);
++    return { ...row, value, left: value === null ? zero : 100 * (Math.min(0, value) - min) / span,
++      width: value === null ? 0 : 100 * Math.abs(value) / span };
++  }) };
++}
++
++export function buildMatrixCharts(report) {
++  const t = report.total;
++  const stages = [['Page visits', 'views'], ['Started form', 'starts'], ['Coverage completed', 'coverage'],
++    ['Insurance completed', 'insurance'], ['Submit attempted', 'attempts'], ['Request confirmed', 'confirmations']];
++  const visits = sum(report.funnel, 'views'), confirmations = sum(report.funnel, 'confirmations');
++  const funnel = { title: 'Website funnel', headline: share(confirmations, visits) || 'No measured visits',
++    caption: 'Visits that reached confirmation',
++    rows: stages.map(([label, key], index) => ({ label, value: sum(report.funnel, key),
++      detail: share(sum(report.funnel, key), visits), tone: index === 5 ? 'mint' : 'navy' })),
++    note: 'Measured visits only; privacy choices and blockers can reduce counts. ' + count.format(sum(report.funnel, 'errors')) +
++      ' visits had a submission error; those visits may also have succeeded.' };
++  const outcomes = { title: 'Lead outcomes', headline: share(t.sold, t.leads) || 'No customer leads',
++    caption: 'Requests that reached a policy sale',
++    rows: [['Customer requests', 'leads', 'navy'], ['Reached contact', 'contacted', 'contacted'],
++      ['Reached quote', 'quoted', 'quoted'], ['Reached policy sale', 'sold', 'sold']]
++      .map(([label, key, tone]) => ({ label, value: t[key], detail: share(t[key], t.leads), tone })),
++    note: 'Stages overlap: sold leads also count as quoted and contacted. Includes recorded history for customer leads received in this period; tests are excluded.' };
++  const finance = { title: 'Revenue, expenses & profit', headline: known(report.profit) ? currency.format(report.profit) : 'Incomplete records',
++    caption: 'Profit before tax on recorded amounts', money: true,
++    rows: [['Lead revenue', 'gross', 'mint'], ['Advertising', 'ad', 'navy'], ['Direct costs', 'costs', 'muted'],
++      ['Overhead', 'overhead', 'muted'], ['Profit before tax', 'profit', report.profit < 0 ? 'loss' : 'profit']]
++      .map(([label, key, tone]) => ({ label, value: number(report[key]), tone,
++        unknown: key === 'profit' ? 'Needs complete records' : (key === 'gross' && t.revenueEntries > 0 || key === 'costs' && t.costEntries > 0) ? 'Incomplete' : 'Not recorded' })),
++    note: count.format(t.revenueEntries) + ' of ' + count.format(t.leads) + ' leads have revenue; ' + count.format(t.costEntries) +
++      ' have direct costs. Unknown amounts stay blank. Revenue means lead/referral income, not policy premiums. Advertising dates use the account timezone shown below.' };
++  return { funnel, outcomes, finance, traffic: sourceSeries(report.traffic, 'platform', 'views'),
++    sourceLeads: sourceSeries(report.groups.source, 'name', 'leads') };
++}
++
++export function renderMatrixCharts(report, period, doc = document) {
++  const model = buildMatrixCharts(report);
++  const node = (tag, text, className) => {
++    const element = doc.createElement(tag);
++    if (text != null) element.textContent = text;
++    if (className) element.className = className;
++    return element;
++  };
++  const moneyOrCount = (row, money) => row.value === null ? row.unknown || 'Not recorded' : (money ? currency : count).format(row.value);
++  const bars = (series, money = false) => {
++    const scale = barGeometry(series), list = node('ul', null, 'matrix-bars');
++    list.style.setProperty('--chart-zero', scale.zero + '%');
++    for (const row of scale.rows) {
++      const li = node('li', null, 'matrix-bar-row');
++      const heading = node('div', null, 'matrix-bar-heading');
++      heading.append(node('span', row.label), node('strong', moneyOrCount(row, money) + (row.detail ? ' · ' + row.detail : '')));
++      const track = node('div', null, 'matrix-bar-track'); track.setAttribute('aria-hidden', 'true');
++      if (row.value !== null && row.value !== 0) {
++        const bar = node('span', null, 'matrix-bar-fill'); bar.dataset.tone = row.tone;
++        bar.style.left = row.left + '%'; bar.style.width = row.width + '%'; track.append(bar);
++      } else if (row.value === 0) track.append(node('span', null, 'matrix-bar-zero'));
++      else track.classList.add('matrix-bar-missing');
++      li.append(heading, track); list.append(li);
++    }
++    const wrap = node('div'); wrap.append(list);
++    if (money && scale.min !== scale.max) {
++      const axis = node('div', null, 'matrix-axis'); axis.setAttribute('aria-hidden', 'true');
++      axis.append(node('span', currency.format(scale.min)), node('span', currency.format(scale.max)));
++      wrap.append(axis);
++      if (scale.min < 0) wrap.append(node('p', 'Losses extend left of the zero line.', 'matrix-chart-note'));
++    }
++    return wrap;
++  };
++  const card = data => {
++    const figure = node('figure', null, 'matrix-chart-card');
++    const caption = node('figcaption'); caption.append(node('h3', data.title));
++    figure.append(caption, node('p', data.headline, 'matrix-chart-headline'), node('p', data.caption, 'matrix-chart-caption'),
++      bars(data.rows, data.money), node('p', data.note, 'matrix-chart-note'));
++    return figure;
++  };
++  const section = node('section', null, 'matrix-charts');
++  const heading = node('div', null, 'heading');
++  heading.append(node('h3', 'Performance at a glance'), node('span', period.start + ' through ' + period.end, 'matrix-chart-note'));
++  const grid = node('div', null, 'matrix-chart-grid');
++  const sourceCard = node('figure', null, 'matrix-chart-card');
++  const caption = node('figcaption'); caption.append(node('h3', 'Where traffic & leads come from'));
++  const toggle = node('div', null, 'matrix-chart-toggle'); toggle.setAttribute('role', 'group'); toggle.setAttribute('aria-label', 'Source chart measure');
++  const sourceBody = node('div'); sourceBody.setAttribute('aria-live', 'polite');
++  const choices = [['Page views', model.traffic], ['Leads', model.sourceLeads]];
++  const choose = index => {
++    const [label, series] = choices[index];
++    [...toggle.children].forEach((button, i) => button.setAttribute('aria-pressed', String(i === index)));
++    sourceBody.replaceChildren(node('p', count.format(series.total), 'matrix-chart-headline'),
++      node('p', label + ' across all sources', 'matrix-chart-caption'),
++      series.total > 0 ? bars(series.rows) : node('p', 'No ' + label.toLowerCase() + ' recorded for this period.', 'matrix-chart-empty'),
++      node('p', index === 0 ? 'Homepage views, not unique visitors. Refreshes count again. Hidden referrals appear as Direct / unknown.' :
++        'Customer requests by recorded source. This measures lead volume, not each source’s visitor-to-lead conversion rate.', 'matrix-chart-note'));
++  };
++  choices.forEach(([label], index) => { const button = node('button', label); button.type = 'button'; button.onclick = () => choose(index); toggle.append(button); });
++  sourceCard.append(caption, toggle, sourceBody); choose(0);
++  grid.append(card(model.funnel), card(model.outcomes), sourceCard, card(model.finance));
++  section.append(heading, grid); return section;
++}
 diff --git a/src/matrix-routes.js b/src/matrix-routes.js
 new file mode 100644
 index 0000000..9f25354
@@ -715,7 +983,7 @@ index 0000000..732a7e3
 +    overhead,contribution,profit:contribution!=null && overhead!=null?contribution-overhead:null};
 +}
 diff --git a/src/portal.html b/src/portal.html
-index 8e57fc5..9da9438 100644
+index 8e57fc5..a1554f2 100644
 --- a/src/portal.html
 +++ b/src/portal.html
 @@ -15,14 +15,15 @@
@@ -737,14 +1005,25 @@ index 8e57fc5..9da9438 100644
  .status-select option { background-color: white; color: var(--ink); }
  .status {
    display: inline-block;
-@@ -87,13 +88,27 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+@@ -37,6 +38,9 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+ @media(max-width:1250px){.metrics{grid-template-columns:repeat(4,minmax(0,1fr))}.toolbar{grid-template-columns:minmax(210px,2fr) repeat(2,1fr)}.nav-links{margin-left:15px;gap:15px}.visual-grid{grid-template-columns:1.4fr 1fr}.visual-grid .aging{grid-column:1/-1}.age-list{grid-template-columns:repeat(3,1fr)}.age-row{border-right:1px solid var(--line);padding-right:15px}.age-footer{margin-top:14px}.workspace-tag{display:none}}
+ @media(max-width:800px){.top .nav{padding:12px 20px;flex-wrap:wrap;gap:14px}.nav-links{order:3;width:100%;margin:0}.wrap{padding:22px 20px}.overview{align-items:start;flex-direction:column}.overview-controls{flex-wrap:wrap}.updated{text-align:left}.visual-grid,.reports-grid,.detail-columns{grid-template-columns:1fr}.visual-grid .aging{grid-column:auto}.age-list{grid-template-columns:1fr}.age-row{border:0}.toolbar{grid-template-columns:1fr 1fr}.toolbar>label:first-child{grid-column:1/-1}.filter-secondary{flex-wrap:wrap}.filter-secondary .filter-hint{margin-left:0}.detail{padding:18px}.panel{padding:16px}.metrics{gap:8px}.metric{padding:12px}.metric strong{font-size:25px}.detail-columns{gap:12px}}
+ @media(max-width:500px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.brand{font-size:19px}.nav>a:last-child{font-size:12px}.wrap{padding:20px 14px}.overview-controls{gap:8px}.period{min-width:140px}input,select,textarea{font-size:16px}button,.small{min-height:44px}.contact-fields{grid-template-columns:1fr}.contact-fields .wide{grid-column:auto}dialog{width:calc(100% - 16px);max-height:calc(100% - 16px)}.contact div{align-items:start}.updates li{flex-wrap:wrap}.chart{gap:4px}.chart-column small{font-size:8px}}
++.matrix-charts{margin:24px 0;font-size:16px}.matrix-charts>.heading{margin-bottom:14px}.matrix-charts>.heading h3{font-size:20px;margin:0}.matrix-chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.matrix-chart-card{margin:0;padding:24px;border:1px solid var(--line);border-radius:12px;background:#fafcfd;min-width:0}.matrix-chart-card h3{font-size:18px;line-height:1.3;margin:0 0 18px}.matrix-chart-headline{font-size:30px;font-weight:800;letter-spacing:-.7px;line-height:1.2;margin:0 0 5px;font-variant-numeric:tabular-nums}.matrix-chart-caption{font-size:14px;color:var(--muted);margin:0 0 22px}.matrix-chart-note{font-size:14px;color:var(--muted);line-height:1.5;margin:18px 0 0}.heading>.matrix-chart-note{margin:0}.matrix-bars{list-style:none;margin:0;padding:0;display:grid;gap:15px}.matrix-bar-heading{display:flex;justify-content:space-between;align-items:baseline;gap:12px;font-size:14px;margin-bottom:6px;overflow-wrap:anywhere}.matrix-bar-heading>span{min-width:0}.matrix-bar-heading strong{font-size:14px;font-weight:650;font-variant-numeric:tabular-nums;flex-shrink:0}.matrix-bar-track{position:relative;height:14px;background:#e8eef2;border-radius:3px}.matrix-bar-track:before{content:'';position:absolute;left:var(--chart-zero);top:-3px;bottom:-3px;width:1px;background:#8c9dab}.matrix-bar-fill{position:absolute;height:100%;background:var(--navy);border-radius:3px}.matrix-bar-fill[data-tone='mint']{background:#39caa5}.matrix-bar-fill[data-tone='contacted']{background:#fff000;box-shadow:inset 0 0 0 1px #9a8500}.matrix-bar-fill[data-tone='quoted']{background:#7c3aed}.matrix-bar-fill[data-tone='sold']{background:#22e65f;box-shadow:inset 0 0 0 1px #13943b}.matrix-bar-fill[data-tone='muted']{background:#8298a8}.matrix-bar-fill[data-tone='profit']{background:#08745b}.matrix-bar-fill[data-tone='loss']{background:#c62c40}.matrix-bar-zero{position:absolute;width:6px;height:6px;top:4px;left:var(--chart-zero);transform:translateX(-50%);border-radius:50%;background:#586d7d}.matrix-bar-missing{background:transparent;border:1px dashed #bacbd4}.matrix-bar-missing:before{display:none}.matrix-axis{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-top:10px;font-variant-numeric:tabular-nums}.matrix-chart-toggle{display:inline-flex;gap:4px;padding:4px;border:1px solid var(--line);border-radius:9px;background:white;margin:0 0 18px}.matrix-chart-toggle button{font-size:14px;min-height:40px;border:0;background:transparent}.matrix-chart-toggle button[aria-pressed='true']{background:var(--navy);color:white}.matrix-chart-empty{color:var(--muted);padding:20px 0;font-size:16px}.matrix-figures{margin:24px 0}.matrix-figures>summary{font-size:16px;font-weight:700;cursor:pointer;padding:12px 0}.matrix-figures .report{font-size:14px}.matrix-figures .report th,.matrix-figures .sub{font-size:14px}
++@media(max-width:850px){.matrix-chart-grid{grid-template-columns:1fr}.matrix-chart-card{padding:18px}.matrix-chart-headline{font-size:26px}}
++@media(max-width:420px){.matrix-chart-card{padding:14px}.matrix-bar-heading{flex-wrap:wrap;gap:2px 10px}.matrix-bar-heading strong{margin-left:auto}}
+ </style>
+ </head>
+ <body>
+@@ -87,13 +91,28 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
  <div class="page-controls"><p class="message" id="listMessage" role="status">Loading requests…</p><div class="pager" id="pager" hidden><button type="button" id="previous">Previous</button><button type="button" id="next">Next</button></div></div>
  </section>
  <section id="reports" aria-labelledby="reports-title"><div class="heading" style="margin:28px 0 14px"><div><p class="eyebrow">Know what performs</p><h2 id="reports-title">Performance reports</h2></div><span class="sub">Selected period + data view · independent of inbox filters</span></div>
 +<details class="panel" id="ownerMatrix" hidden>
-+<summary><strong>Owner analytics &amp; finances</strong></summary>
++<summary><strong>Owner graphs, analytics &amp; finances</strong></summary>
 +<p class="sub">Customer leads by received date in Central time. Date ranges are inclusive. Imported Meta expenses use the ad account timezone shown below. Test leads are excluded.</p>
 +<form class="toolbar" id="matrixRange"><label>From<input required type="date" id="matrixStart"></label><label>Through<input required type="date" id="matrixEnd"></label><button>Run report</button></form>
++<p class="message" id="matrixMessage" role="status"></p><div id="matrixOutput"></div>
 +<section class="section-row" aria-labelledby="financial-entry-title"><h3 id="financial-entry-title">Record revenue and expenses</h3>
 +<p>Record actual amounts in US dollars. Leave unknown amounts blank; enter 0 only when you know there was no revenue or cost.</p>
 +<p><strong>Lead revenue:</strong> Open a lead, then expand <strong>Lead quality and financials</strong> to enter what an agency paid for that lead. Marking a policy Sold does not record revenue.</p>
@@ -753,7 +1032,7 @@ index 8e57fc5..9da9438 100644
 +<form class="toolbar" id="matrixSpend"><label>Date<input name="date" type="date" required></label><label>Platform<select name="platform" required><option value="">Choose platform</option><option value="Meta">Meta (Facebook / Instagram)</option><option>Google</option><option>Bing</option><option>TikTok</option><option>YouTube</option><option>Pinterest</option><option>LinkedIn</option><option>Email</option><option>Other</option></select></label><label>Campaign<input name="campaign" required maxlength="120" placeholder="Exact campaign name"></label><label>Spend ($)<input name="spend" type="number" step=".01" min="0" required></label><label>Impressions<input name="impressions" type="number" min="0"></label><label>Clicks<input name="clicks" type="number" min="0"></label><button>Save spend</button><span role="status"></span></form></details>
 +<details><summary>Record operating overhead</summary><p>Enter the total for one date and category. Saving it again replaces that amount. Record costs on the date charged. Add multiple charges in the same category and date into one daily total. Keep advertising and per-lead direct costs out of this section to avoid counting them twice.</p><form class="toolbar" id="matrixOverhead"><label>Date<input type="date" name="date" required></label><label>Category<input name="category" maxlength="80" list="expenseCategories" placeholder="Choose or type a category" required></label><datalist id="expenseCategories"><option value="Email / Resend"><option value="SMS / Twilio"><option value="Hosting"><option value="Database / Supabase"><option value="Domain"><option value="Software"><option value="Other"></datalist><label>Amount ($)<input name="amount" type="number" step=".01" min="0" required></label><button>Save expense</button><span role="status"></span></form></details>
 +<div class="section-row"><h3>Meta advertising connection</h3><p id="metaConnectionStatus" role="status">Run the report to check connection status.</p><p class="sub">Daily imports refresh the last 35 completed days for Quote Authority LLC. Today is not included. Imported dates use Meta totals instead of manual Meta, Facebook or Instagram entries. Other advertising expenses stay manual.</p><button type="button" id="metaSync">Sync Meta now</button><p class="message" id="metaSyncMessage" role="status"></p></div>
-+</section><p class="message" id="matrixMessage" role="status"></p><div id="matrixOutput"></div>
++</section>
 +</details>
  <div class="reports-grid">
  <section class="panel"><h3>Requests by platform / source</h3><p class="sub">Submitted requests, not page views. Older untagged requests remain Direct / unknown.</p><div class="report-scroll report-wrap"><table class="report"><thead><tr><th>Source</th><th>Leads</th><th>Quoted / sold</th><th>Sold</th><th>Conversion</th></tr></thead><tbody id="sourceReport"></tbody></table></div></section>
@@ -766,7 +1045,7 @@ index 8e57fc5..9da9438 100644
  </div></section>
  <details class="panel definitions"><summary>How these metrics are calculated</summary><ul><li>Dashboard metrics use your assigned leads received in the selected rolling period. Search, status and other inbox filters apply only to the lead table and its export.</li><li>Quoted or sold combines the current Quoted and Sold statuses. Sold conversion is currently Sold divided by all leads in the period. These are current outcomes, not a historical funnel or sales booked during the period.</li><li>First status update averages elapsed time from submission to the first recorded status change. It does not measure actual calls, replies or time to customer contact.</li><li>Open lead age is time since receipt. The attention queue flags New requests older than 24 hours and open requests with no recorded update for 7 days.</li><li>Customer leads excludes the established QA test sources qa-private-test and qa-email-test. Use Test submissions to inspect those requests.</li><li>Daily volume uses UTC calendar days. Other displayed dates use America/Chicago. Period comparison uses the immediately preceding window of equal length.</li></ul></details>
  <p class="footer-note" id="datasetNote"></p>
-@@ -122,7 +137,10 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
+@@ -122,7 +141,10 @@ dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(calc(
        <label>Agent notes<textarea id="notes" maxlength="4000" placeholder="Add a follow-up note"></textarea></label>
  </div>
  <div class="edit-controls"><button type="submit" class="primary" id="saveLead">Save changes</button><p class="message" id="detailMessage" role="status"></p></div>
@@ -779,10 +1058,16 @@ index 8e57fc5..9da9438 100644
  <section class="section-row"><h3>Activity</h3><ul class="updates" id="events"></ul></section></div></div>
  </div>
 diff --git a/src/portal.js b/src/portal.js
-index 0721e0a..440947d 100644
+index 0721e0a..6a40c55 100644
 --- a/src/portal.js
 +++ b/src/portal.js
-@@ -6,8 +6,8 @@ const zone = new Intl.DateTimeFormat('en-US', {
+@@ -1,4 +1,5 @@
+ import { requestJson as api, requestCsv } from './request.js';
++import { renderMatrixCharts } from './matrix-charts.mjs';
+ const el = id => document.getElementById(id);
+ const pageSize = 25;
+ const zone = new Intl.DateTimeFormat('en-US', {
+@@ -6,8 +7,8 @@ const zone = new Intl.DateTimeFormat('en-US', {
  });
  const statuses = [
    { value: 'New', label: 'New', dot: '🔴' },
@@ -793,7 +1078,7 @@ index 0721e0a..440947d 100644
    { value: 'Sold', label: 'Sold' },
    { value: 'DNR', label: 'Did not respond' },
  ];
-@@ -186,6 +186,12 @@ function renderAnalytics(counts, sources, a) {
+@@ -186,6 +187,12 @@ function renderAnalytics(counts, sources, a) {
  }
  function buildRow(lead) {
    const row = node('tr');
@@ -806,7 +1091,7 @@ index 0721e0a..440947d 100644
    const name = node('td'); const nameButton = node('button', lead.first_name + ' ' + lead.last_name, 'text-button lead-name');
    nameButton.type = 'button'; nameButton.onclick = () => openLead(lead.id);
    name.append(nameButton, node('span', lead.reference, 'meta'));
-@@ -194,28 +200,57 @@ function buildRow(lead) {
+@@ -194,28 +201,57 @@ function buildRow(lead) {
    const email = node('a', lead.email, 'meta'); email.href = 'mailto:' + encodeURIComponent(lead.email).replace('%40', '@'); contact.append(phone, email);
    const coverage = node('td', lead.coverage.join(', ')); coverage.append(node('span', lead.currently_insured ? 'Currently insured' : 'Not currently insured', 'meta'));
    const source = node('td', sourceLabel(lead.source)); source.append(node('span', lead.campaign || 'No campaign', 'meta'));
@@ -868,7 +1153,7 @@ index 0721e0a..440947d 100644
      renderAnalytics(counts, sources, analytics);
      const offline = [];
      if (!delivery.email) offline.push('Email delivery needs setup.');
-@@ -235,7 +270,8 @@ async function loadList({ focusLead, announce = true } = {}) {
+@@ -235,7 +271,8 @@ async function loadList({ focusLead, announce = true } = {}) {
        : total ? 'No leads match your filters.' : 'No quote requests yet.');
      if (focusLead && !el('leadDialog').open) {
        const index = leads.findIndex(lead => lead.id === focusLead);
@@ -878,7 +1163,7 @@ index 0721e0a..440947d 100644
      }
    } catch (error) {
      if (request === listRequest) notify(el('listMessage'), error.message, true);
-@@ -275,6 +311,7 @@ function historyRow(label, state, tag = 'li') {
+@@ -275,6 +312,7 @@ function historyRow(label, state, tag = 'li') {
  }
  
  function fillDetail({ lead, events, jobs, delivery }) {
@@ -886,7 +1171,24 @@ index 0721e0a..440947d 100644
    current = lead;
    const name = lead.first_name + ' ' + lead.last_name;
    el('detailName').textContent = name;
-@@ -442,3 +479,95 @@ el('signOut').addEventListener('click', async () => {
+@@ -351,7 +389,7 @@ document.querySelectorAll('[data-attention]').forEach(button => {
+     resetInbox(); attention = next; void loadList(); el('inbox').scrollIntoView(); };
+ });
+ el('clearAttention').onclick = () => { attention = ''; page = 0; void loadList(); };
+-el('refresh').onclick = () => loadList();
++el('refresh').onclick = () => { void loadList(); if(!el('ownerMatrix').hidden && el('ownerMatrix').open) void refreshMatrix(); };
+ el('export').onclick = async () => {
+   el('export').disabled = true;
+   el('exportMessage').hidden = false;
+@@ -401,6 +439,7 @@ el('editForm').onsubmit = async event => {
+       notify(el('detailMessage'), detail.lead.is_test ? 'Saved as a test. Removed from live leads and metrics.' : 'Changes saved.');
+     }
+     await loadList({ focusLead: lead.id, announce: false });
++    if(!el('ownerMatrix').hidden && el('ownerMatrix').open) void refreshMatrix();
+   } catch (error) {
+     if (request === detailRequest) notify(el('detailMessage'), error.message, true);
+   } finally {
+@@ -442,3 +481,98 @@ el('signOut').addEventListener('click', async () => {
      alert(error.message);
    }
  });
@@ -903,7 +1205,7 @@ index 0721e0a..440947d 100644
 +  if(!rows.length){const cell=body.insertRow().insertCell();cell.colSpan=columns.length;cell.textContent='No records for this period.';}
 +  wrap.append(table);section.append(wrap);return section;
 +}
-+function matrixRender(r) {
++function matrixRender(r, period) {
 +  const m=r.meta, run=m?.run;
 +  if(m){
 +    const when=value=>new Date(value).toLocaleString('en-US',{timeZone:'America/Chicago'});
@@ -939,14 +1241,17 @@ index 0721e0a..440947d 100644
 +    panels.push(matrixTable(title+' performance',[title,'Leads','Qualified','Contact %','Quote %','Sold','Sales %','Recorded revenue'],
 +     r.groups[dim].map(x=>[x.name,x.leads,x.qualified,percent(x.contacted,x.leads),percent(x.quoted,x.leads),x.sold,percent(x.sold,x.leads),dollars(x.revenueEntries===x.leads?x.revenue:null)])));
 +  }
-+  el('matrixOutput').replaceChildren(...panels);
++  const figures=node('details',null,'matrix-figures');
++  figures.append(node('summary','View detailed figures and performance tables'),...panels);
++  el('matrixOutput').replaceChildren(renderMatrixCharts(r,period),figures);
 +}
 +let matrixSequence=0;
 +async function refreshMatrix(){
 +  const sequence=++matrixSequence;
++  const period={start:el('matrixStart').value,end:el('matrixEnd').value};
 +  el('matrixOutput').replaceChildren();el('matrixMessage').textContent='Loading report…';
-+  try{const data=await api('/api/agent/matrix?'+new URLSearchParams({start:el('matrixStart').value,end:el('matrixEnd').value}));
-+    if(sequence===matrixSequence){matrixRender(data);el('matrixMessage').textContent='';}
++  try{const data=await api('/api/agent/matrix?'+new URLSearchParams(period));
++    if(sequence===matrixSequence){matrixRender(data,period);el('matrixMessage').textContent='';}
 +  }catch(e){if(sequence===matrixSequence)el('matrixMessage').textContent=e.message;}
 +}
 +const centralToday=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Chicago',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
