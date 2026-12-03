@@ -169,6 +169,101 @@ index 0000000..fa3c098
 +    assert.equal(saved.args.p,'Meta');assert.equal(saved.args.c,'Bundle');
 +  }finally{global.fetch=original;env.DB.close();}
 +});
+diff --git a/scripts/meta-database-test.sql b/scripts/meta-database-test.sql
+new file mode 100644
+index 0000000..8f8e940
+--- /dev/null
++++ b/scripts/meta-database-test.sql
+@@ -0,0 +1,40 @@
++-- Execute as an administrative transaction. Every fixture and change is rolled back.
++begin;
++do $$
++declare j uuid; j2 uuid; j3 uuid; payload jsonb; result jsonb; prior numeric;
++ acct jsonb := '{"id":"1754179285682137","name":"QA transaction test","currency":"USD","timezone":"America/Los_Angeles"}';
++begin
++ if exists(select 1 from quoteauthority.ad_spend where spend_date='2020-01-01') then raise exception 'Fixture date occupied'; end if;
++ if has_function_privilege('anon','public.qa_meta_enqueue()','execute') or has_function_privilege('authenticated','public.qa_meta_finish(uuid,jsonb,jsonb,text)','execute') then raise exception 'Excess RPC privileges'; end if;
++ insert into quoteauthority.meta_import_runs(nonce_hash,status,start_day,end_day)
++ values(encode(extensions.digest('transaction-nonce','sha256'),'hex'),'queued','2020-01-01','2020-01-01') returning id into j;
++ if public.qa_meta_claim(j,'wrong') is not null then raise exception 'Wrong nonce accepted'; end if;
++ if public.qa_meta_claim(j,'transaction-nonce') is null then raise exception 'Correct nonce rejected'; end if;
++ if public.qa_meta_claim(j,'transaction-nonce') is not null then raise exception 'Replay accepted'; end if;
++ perform public.qa_matrix_set_spend('2020-01-01','Meta','Bundle',99,1000,10);
++ perform public.qa_matrix_set_spend('2020-01-01','Google','Search',7,700,7);
++ payload := '[{"day":"2020-01-01","campaign_id":"101","campaign_name":"Bundle","spend":12.34,"impressions":100,"clicks":5}]';
++ perform public.qa_meta_finish(j,payload,acct,null);
++ result := public.qa_matrix_inputs('2020-01-01','2020-01-02');
++ select sum((value->>'spend')::numeric) into prior from jsonb_array_elements(result->'spend');
++ if prior<>19.34 or (result#>>'{meta,manual_rows_superseded}')::int<>1 then raise exception 'Manual overlap or total incorrect'; end if;
++ insert into quoteauthority.meta_import_runs(nonce_hash,status,start_day,end_day) values('test','running','2020-01-01','2020-01-01') returning id into j2;
++ perform public.qa_meta_finish(j2,payload,acct,null);
++ if (select count(*) from quoteauthority.ad_spend where spend_date='2020-01-01' and import_source='meta')<>1 then raise exception 'Duplicate imported spend'; end if;
++ insert into quoteauthority.meta_import_runs(nonce_hash,status,start_day,end_day) values('test','running','2020-01-01','2020-01-01') returning id into j3;
++ begin
++   perform public.qa_meta_finish(j3,payload||payload,acct,null);
++   raise exception 'Duplicate report unexpectedly accepted';
++ exception when unique_violation then null;
++ end;
++ if (select sum(spend) from quoteauthority.ad_spend where spend_date='2020-01-01' and import_source='meta')<>12.34 then raise exception 'Invalid report destroyed prior spend'; end if;
++ -- Empty successful API snapshots clear corrected imported costs, preserve manual
++ -- originals, and expose a verified zero rather than an unknown dash.
++ perform public.qa_meta_finish(j3,'[]',acct,null);
++ result:=public.qa_matrix_inputs('2020-01-01','2020-01-02');
++ select sum((value->>'spend')::numeric) into prior from jsonb_array_elements(result->'spend');
++ if prior<>7 or (select count(*) from jsonb_array_elements(result->'spend') v where v->>'platform'='Meta' and (v->>'spend')::numeric=0)<>1 then raise exception 'Zero-spend coverage incorrect'; end if;
++ if (select sum(spend) from quoteauthority.ad_spend where spend_date='2020-01-01' and import_source='manual')<>106 then raise exception 'Manual originals modified'; end if;
++end $$;
++rollback;
++select 'PASS: one-use authorization, permissions, overlap, totals, repeat imports, atomic rollback, and verified zero coverage' as result;
+diff --git a/scripts/meta-import.test.mjs b/scripts/meta-import.test.mjs
+new file mode 100644
+index 0000000..201ea45
+--- /dev/null
++++ b/scripts/meta-import.test.mjs
+@@ -0,0 +1,43 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {ACCOUNT,VERSION,importInsights,normalizeRows} from '../supabase/functions/meta-ad-spend/core.mjs';
++import {buildOwnerMatrix} from '../src/matrix.mjs';
++const account={account_id:ACCOUNT,name:'Quote Authority LLC',currency:'USD',timezone_name:'America/Chicago'};
++const row={account_id:ACCOUNT,account_currency:'USD',campaign_id:'101',campaign_name:'Bundle',date_start:'2025-12-01',date_stop:'2025-12-01',spend:'12.34',impressions:'100',clicks:'5'};
++test('empty account produces verified zero rows, not an error',async()=>{
++ const result=await importInsights('test','2025-11-01','2025-12-01',async u=>Response.json(String(u).includes('/insights')?{data:[]}:account));
++ assert.equal(result.rows.length,0);assert.equal(result.account.id,ACCOUNT);
++});
++test('pagination rebuilds exact account scope; authorization never appears in URL',async()=>{
++ const seen=[];
++ const result=await importInsights('private-test','2025-12-01','2025-12-02',async (u,o)=>{
++  seen.push(u);assert(!u.includes('private-test'));assert.equal(o.redirect,'error');assert.equal(o.headers.Authorization,'Bearer private-test');
++  if(seen.length===1)return Response.json(account);
++  if(seen.length===2)return Response.json({data:[row],paging:{next:`https://graph.facebook.com/${VERSION}/act_${ACCOUNT}/insights?access_token=should-not-copy`,cursors:{after:'NEXT'}}});
++  assert.equal(new URL(u).searchParams.get('after'),'NEXT');assert.equal(new URL(u).searchParams.get('level'),'campaign');
++  return Response.json({data:[{...row,date_start:'2025-12-02',date_stop:'2025-12-02',spend:'2.01'}]});
++ });
++ assert.equal(result.rows.reduce((s,r)=>s+Math.round(r.spend*100),0),1435);
++});
++test('invalid account, currency, metrics, duplicate rows and wrong-day totals fail closed',()=>{
++ for(const bad of [{account_id:'395218891456626'},{account_currency:'EUR'},{spend:'-1'},{spend:'1.001'},{clicks:'NaN'},{impressions:'2147483648'},{date_stop:'2025-12-02'}]){
++  assert.throws(()=>normalizeRows([{...row,...bad}],'2025-12-01','2025-12-01'));
++ }
++ assert.throws(()=>normalizeRows([row,row],'2025-12-01','2025-12-01'),/duplicate_rows/);
++});
++test('permission and token failures have sanitized errors, never fake zeros',async()=>{
++ await assert.rejects(importInsights('private-test','2025-12-01','2025-12-01',async()=>Response.json({error:{code:190,message:'private-test'}},{status:400})),{message:'token_expired'});
++ const pacific=await importInsights('private-test','2025-12-01','2025-12-01',async u=>Response.json(String(u).includes('/insights')?{data:[]}:{...account,timezone_name:'America/Los_Angeles'}));
++ assert.equal(pacific.account.timezone,'America/Los_Angeles');
++});
++test('hostile pagination cannot receive token or commit a partial report',async()=>{
++ let calls=0;
++ await assert.rejects(importInsights('private-test','2025-12-01','2025-12-01',async()=>Response.json(++calls===1?account:{data:[row],paging:{next:'https://evil.example/steal',cursors:{after:'x'}}})),/invalid_pagination/);
++ assert.equal(calls,2);
++});
++test('campaign IDs survive renaming and ambiguous names cannot double count paid leads',()=>{
++ const leads=[{id:'a',campaign:'101',source:'Facebook',attribution:'{"utm_medium":"paid_social"}'},{id:'b',campaign:'Bundle',source:'Instagram',attribution:'{"utm_medium":"paid_social"}'}];
++ const spend=[{platform:'Meta',campaign_id:'101',campaign_name:'Bundle',spend:20},{platform:'Meta',campaign_id:'102',campaign_name:'Bundle',spend:30}];
++ const r=buildOwnerMatrix(leads,[],spend,[],[]);
++ assert.equal(r.ad,50);assert.deepEqual(r.spend.map(x=>x.paidLeads),[1,0]);assert.equal(r.spend[0].paidCpl,20);
++});
 diff --git a/scripts/site.test.mjs b/scripts/site.test.mjs
 index 92e1040..4ee9d7f 100644
 --- a/scripts/site.test.mjs
@@ -466,10 +561,10 @@ index 79b3794..af0d38e 100644
 +}
 diff --git a/src/matrix-routes.js b/src/matrix-routes.js
 new file mode 100644
-index 0000000..75ff4d8
+index 0000000..9f25354
 --- /dev/null
 +++ b/src/matrix-routes.js
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,51 @@
 +async function ownerMatrix(request,url,env,actor) {
 +  const agent=await agentFor(env,actor);
 +  if(agent.id!=='primary')throw new RequestError(403,'Owner access required.');
@@ -479,7 +574,9 @@ index 0000000..75ff4d8
 +  if(request.method==='POST'){
 +    const x=await readJson(request);
 +    if(!x || typeof x!=='object' || Array.isArray(x))throw new RequestError(422,'Check the reporting fields.');
-+    if(x.kind==='spend'){
++    if(x.kind==='meta_sync'){
++      return json(await call('qa_meta_enqueue',{}));
++    }else if(x.kind==='spend'){
 +      if(!date(x.date)||typeof x.platform!=='string'||!x.platform.trim()||typeof x.campaign!=='string'||!x.campaign.trim()||x.platform.length>80||x.campaign.length>120||x.spend===null||!money(x.spend)||
 +        ![x.impressions,x.clicks].every(n=>n===null || Number.isSafeInteger(n)&&n>=0&&n<2147483648))throw new RequestError(422,'Check the daily spend fields.');
 +      await call('qa_matrix_set_spend',{d:x.date,p:matrixPlatform(x.platform),c:x.campaign.trim(),amount:x.spend,views:x.impressions,taps:x.clicks});
@@ -517,7 +614,7 @@ index 0000000..75ff4d8
 +    if(page.length<250)break;
 +  }
 +  const traffic=(await env.DB.prepare('SELECT platform,sum(page_views) views FROM platform_traffic WHERE hour>=? AND hour<? GROUP BY platform ORDER BY views DESC').bind(...bounds).all()).results;
-+  return json(buildOwnerMatrix(leads,values,inputs.spend,inputs.funnel,traffic,inputs.overhead));
++  return json({...buildOwnerMatrix(leads,values,inputs.spend,inputs.funnel,traffic,inputs.overhead),meta:inputs.meta});
 +}
 diff --git a/src/matrix-rpc.mjs b/src/matrix-rpc.mjs
 new file mode 100644
@@ -542,10 +639,10 @@ index 0000000..6723572
 +}
 diff --git a/src/matrix.mjs b/src/matrix.mjs
 new file mode 100644
-index 0000000..a204722
+index 0000000..732a7e3
 --- /dev/null
 +++ b/src/matrix.mjs
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,71 @@
 +import { platformSource } from './platform.js';
 +
 +export function matrixPlatform(value) {
@@ -561,9 +658,9 @@ index 0000000..a204722
 +  for (const entry of spend) {
 +    const platform = matrixPlatform(entry.platform);
 +    const campaign = String(entry.campaign_name || '').trim();
-+    const key = JSON.stringify([platform, campaign.toLowerCase()]);
++    const key = JSON.stringify([platform, entry.campaign_id || campaign.toLowerCase()]);
 +    if (!campaigns.has(key)) {
-+      campaigns.set(key, { platform, campaign_name: campaign, spend: 0, impressions: 0, clicks: 0 });
++      campaigns.set(key, { platform, campaign_name: campaign, ...(entry.campaign_id ? {campaign_id:entry.campaign_id} : {}), spend: 0, impressions: 0, clicks: 0 });
 +    }
 +    const total = campaigns.get(key);
 +    total.spend = Math.round((total.spend + Number(entry.spend)) * 100) / 100;
@@ -606,7 +703,10 @@ index 0000000..a204722
 +    const matched=leads.filter(lead=>{
 +      const tags=JSON.parse(lead.attribution || '{}'), source=normalize(matrixPlatform(lead.source));
 +      const paid=tags.google_click || /^(cpc|ppc|cpm|display|paid|paid[-_ ]?(social|search|media))$/i.test((tags.utm_medium || '').trim());
-+      return paid && normalize(lead.campaign)===campaign && (source===channel || channel==='meta' && ['facebook','instagram','meta'].includes(source));
++      const sameName=normalize(lead.campaign)===campaign;
++      const uniqueName=spend.filter(x=>normalize(x.platform)===channel && normalize(x.campaign_name)===campaign).length===1;
++      const match=entry.campaign_id && String(lead.campaign)===entry.campaign_id || sameName && uniqueName;
++      return paid && match && (source===channel || channel==='meta' && ['facebook','instagram','meta'].includes(source));
 +    });
 +    entry.paidLeads=matched.length;entry.paidCpl=ratio(entry.spend,matched.length);
 +  }
@@ -615,7 +715,7 @@ index 0000000..a204722
 +    overhead,contribution,profit:contribution!=null && overhead!=null?contribution-overhead:null};
 +}
 diff --git a/src/portal.html b/src/portal.html
-index 8e57fc5..edd453e 100644
+index 8e57fc5..9da9438 100644
 --- a/src/portal.html
 +++ b/src/portal.html
 @@ -15,14 +15,15 @@
@@ -643,7 +743,7 @@ index 8e57fc5..edd453e 100644
  <section id="reports" aria-labelledby="reports-title"><div class="heading" style="margin:28px 0 14px"><div><p class="eyebrow">Know what performs</p><h2 id="reports-title">Performance reports</h2></div><span class="sub">Selected period + data view · independent of inbox filters</span></div>
 +<details class="panel" id="ownerMatrix" hidden>
 +<summary><strong>Owner analytics &amp; finances</strong></summary>
-+<p class="sub">Customer leads by received date. Dates are inclusive, in Central time. Test leads are excluded.</p>
++<p class="sub">Customer leads by received date in Central time. Date ranges are inclusive. Imported Meta expenses use the ad account timezone shown below. Test leads are excluded.</p>
 +<form class="toolbar" id="matrixRange"><label>From<input required type="date" id="matrixStart"></label><label>Through<input required type="date" id="matrixEnd"></label><button>Run report</button></form>
 +<section class="section-row" aria-labelledby="financial-entry-title"><h3 id="financial-entry-title">Record revenue and expenses</h3>
 +<p>Record actual amounts in US dollars. Leave unknown amounts blank; enter 0 only when you know there was no revenue or cost.</p>
@@ -652,7 +752,7 @@ index 8e57fc5..edd453e 100644
 +<p class="sub">Enter one daily total per platform and campaign. Re-entering the same combination replaces your manual total. Use the campaign name from your ads. For Meta, enter the combined Facebook and Instagram total once. Impressions and clicks are optional. Use this only for spend that has not been imported.</p>
 +<form class="toolbar" id="matrixSpend"><label>Date<input name="date" type="date" required></label><label>Platform<select name="platform" required><option value="">Choose platform</option><option value="Meta">Meta (Facebook / Instagram)</option><option>Google</option><option>Bing</option><option>TikTok</option><option>YouTube</option><option>Pinterest</option><option>LinkedIn</option><option>Email</option><option>Other</option></select></label><label>Campaign<input name="campaign" required maxlength="120" placeholder="Exact campaign name"></label><label>Spend ($)<input name="spend" type="number" step=".01" min="0" required></label><label>Impressions<input name="impressions" type="number" min="0"></label><label>Clicks<input name="clicks" type="number" min="0"></label><button>Save spend</button><span role="status"></span></form></details>
 +<details><summary>Record operating overhead</summary><p>Enter the total for one date and category. Saving it again replaces that amount. Record costs on the date charged. Add multiple charges in the same category and date into one daily total. Keep advertising and per-lead direct costs out of this section to avoid counting them twice.</p><form class="toolbar" id="matrixOverhead"><label>Date<input type="date" name="date" required></label><label>Category<input name="category" maxlength="80" list="expenseCategories" placeholder="Choose or type a category" required></label><datalist id="expenseCategories"><option value="Email / Resend"><option value="SMS / Twilio"><option value="Hosting"><option value="Database / Supabase"><option value="Domain"><option value="Software"><option value="Other"></datalist><label>Amount ($)<input name="amount" type="number" step=".01" min="0" required></label><button>Save expense</button><span role="status"></span></form></details>
-+<div class="section-row"><h3>Meta advertising connection</h3><p><strong>Not connected.</strong> Manual Meta spending is available above. Automatic imports need a Meta ad account and authorized reporting access. A Facebook page alone is not enough.</p><p>Once connected, imports should supply daily campaign spending, impressions, and clicks. No automatic import is running yet.</p></div>
++<div class="section-row"><h3>Meta advertising connection</h3><p id="metaConnectionStatus" role="status">Run the report to check connection status.</p><p class="sub">Daily imports refresh the last 35 completed days for Quote Authority LLC. Today is not included. Imported dates use Meta totals instead of manual Meta, Facebook or Instagram entries. Other advertising expenses stay manual.</p><button type="button" id="metaSync">Sync Meta now</button><p class="message" id="metaSyncMessage" role="status"></p></div>
 +</section><p class="message" id="matrixMessage" role="status"></p><div id="matrixOutput"></div>
 +</details>
  <div class="reports-grid">
@@ -679,7 +779,7 @@ index 8e57fc5..edd453e 100644
  <section class="section-row"><h3>Activity</h3><ul class="updates" id="events"></ul></section></div></div>
  </div>
 diff --git a/src/portal.js b/src/portal.js
-index 0721e0a..e7649f5 100644
+index 0721e0a..440947d 100644
 --- a/src/portal.js
 +++ b/src/portal.js
 @@ -6,8 +6,8 @@ const zone = new Intl.DateTimeFormat('en-US', {
@@ -786,7 +886,7 @@ index 0721e0a..e7649f5 100644
    current = lead;
    const name = lead.first_name + ' ' + lead.last_name;
    el('detailName').textContent = name;
-@@ -442,3 +479,74 @@ el('signOut').addEventListener('click', async () => {
+@@ -442,3 +479,95 @@ el('signOut').addEventListener('click', async () => {
      alert(error.message);
    }
  });
@@ -804,6 +904,19 @@ index 0721e0a..e7649f5 100644
 +  wrap.append(table);section.append(wrap);return section;
 +}
 +function matrixRender(r) {
++  const m=r.meta, run=m?.run;
++  if(m){
++    const when=value=>new Date(value).toLocaleString('en-US',{timeZone:'America/Chicago'});
++    const errors={token_expired:'The Meta token needs renewal.',permission_denied:'Meta reporting permission needs attention.',timezone_mismatch:'Meta account timezone must match Central time.',account_mismatch:'The account or currency does not match.',rate_limited:'Meta temporarily limited reporting requests.'};
++    let status=m.last_success?'Connected to '+m.account_name+'. Last successful sync: '+when(m.last_success)+' Central.':'Waiting for the first successful Meta sync.';
++    if(run?.status==='error')status+=' Latest sync failed. '+(errors[run.error_code]||'Retry the sync; previously imported data is preserved.');
++    if(['queued','running'].includes(run?.status))status+=' Sync in progress.';
++    if(m.last_success && Date.now()-Date.parse(m.last_success)>48*3600000)status+=' Imports are more than 48 hours old.';
++    if(m.timezone)status+=' Ad spend dates: '+m.timezone+'. Website and lead dates: America/Chicago.';
++    status+=' '+m.covered_days+' imported days in this report. Renew the reporting token by '+m.renew_by+'.';
++    if(m.manual_rows_superseded)status+=' '+m.manual_rows_superseded+' overlapping manual entries are excluded.';
++    el('metaConnectionStatus').textContent=status;
++  }
 +  const t=r.total, reviewed=t.leads-t.unreviewed, sums=(key)=>r.funnel.reduce((s,x)=>s+Number(x[key]),0);
 +  const views=sums('views');
 +  const financiallyComplete=t.revenueEntries+'/'+t.leads+' with revenue; '+t.costEntries+'/'+t.leads+' with direct cost';
@@ -812,7 +925,7 @@ index 0721e0a..e7649f5 100644
 +    ['Lead revenue',dollars(r.gross)],['Revenue less advertising',dollars(r.afterAds)],['Recorded direct costs',dollars(r.costs)],
 +    ['Contribution after ads and direct costs',dollars(r.contribution)],['Contribution margin',percent(r.contribution,r.gross)],
 +    ['Recorded overhead',dollars(r.overhead)],['Profit before tax on recorded amounts',dollars(r.profit)],['Pre-tax margin',percent(r.profit,r.gross)],['Return on ad spend',r.ad>0 && r.gross!=null?(r.gross/r.ad).toFixed(2)+'×':'—'],['Financial records',financiallyComplete]
-+  ],'Recorded period spend divided by customer leads. Revenue is referral revenue. Contribution excludes fixed overhead and taxes. Missing costs or revenue display as —.');
++  ],'Recorded period spend divided by customer leads. Meta costs use the ad account timezone shown above; leads and the website funnel use Central time. Revenue is referral revenue. Contribution excludes fixed overhead and taxes. Missing costs or revenue display as —.');
 +  const panels=[section,matrixTable('Lead quality and outcomes',['Measure','Value'],[
 +    ['Requests',t.leads],['Qualified / reviewed',t.qualified+' / '+reviewed],['Qualification rate among reviewed',percent(t.qualified,reviewed)],
 +    ['Invalid / duplicate / unreviewed',[t.invalid,t.duplicate,t.unreviewed].join(' / ')],['Reached contact stage',percent(t.contacted,t.leads)],['Reached quote stage',percent(t.quoted,t.leads)],
@@ -821,7 +934,7 @@ index 0721e0a..e7649f5 100644
 +  matrixTable('Website funnel',['Stage','Page visits','% of measured visits'],[['Page view','views'],['Started form','starts'],['Completed coverage','coverage'],['Completed insurance','insurance'],['Attempted submission','attempts'],['Received confirmation','confirmations'],['Had submission error','errors']].map(([label,key])=>[label,sums(key),percent(sums(key),views)]),'Measures eligible page visits automatically, excluding analytics opt-outs and browser privacy signals. Earlier visits are not backfilled; blockers may reduce counts. An error can occur on a visit that later succeeds.'),
 +  matrixTable('Traffic sources',['Platform','Homepage views'],r.traffic.map(row=>[row.platform,row.views])),
 +  matrixTable('Funnel by source and device',['Source','Device','Visits','Starts','Confirmed','Conversion'],r.funnel.map(x=>[x.source,x.device,x.views,x.starts,x.confirmations,percent(x.confirmations,x.views)])),
-+  matrixTable('Advertising by campaign',['Platform','Campaign','Spend','Impressions','Clicks','CTR','CPC','CPM','Matched paid leads','Paid CPL'],r.spend.map(x=>[x.platform,x.campaign_name,dollars(x.spend),x.impressions,x.clicks,percent(x.clicks,x.impressions),dollars(x.clicks>0?x.spend/x.clicks:null),dollars(x.impressions>0?1000*x.spend/x.impressions:null),x.paidLeads,dollars(x.paidCpl)]),'Paid CPL uses leads with matching platform, campaign and paid attribution.')];
++  matrixTable('Advertising by campaign',['Platform','Campaign','Spend','Impressions','Clicks','CTR','CPC','CPM','Matched paid leads','Paid CPL'],r.spend.map(x=>[x.platform,x.campaign_name,dollars(x.spend),x.impressions,x.clicks,percent(x.clicks,x.impressions),dollars(x.clicks>0?x.spend/x.clicks:null),dollars(x.impressions>0?1000*x.spend/x.impressions:null),x.paidLeads,dollars(x.paidCpl)]),'Clicks include all Meta ad clicks. Paid CPL requires paid attribution and a matching campaign ID or unique name. Use utm_source=facebook (or instagram), utm_medium=paid_social and utm_campaign={{campaign.id}} in ad links. Duplicate campaign names need an ID match.')];
 +  for(const [dim,title] of Object.entries({source:'Lead source',campaign:'Campaign',city:'City',zip:'ZIP code',agent:'Assigned agent'})){
 +    panels.push(matrixTable(title+' performance',[title,'Leads','Qualified','Contact %','Quote %','Sold','Sales %','Recorded revenue'],
 +     r.groups[dim].map(x=>[x.name,x.leads,x.qualified,percent(x.contacted,x.leads),percent(x.quoted,x.leads),x.sold,percent(x.sold,x.leads),dollars(x.revenueEntries===x.leads?x.revenue:null)])));
@@ -840,6 +953,14 @@ index 0721e0a..e7649f5 100644
 +for(const id of ['matrixSpend','matrixOverhead'])el(id).elements.date.value=centralToday;
 +el('matrixEnd').value=centralToday;el('matrixStart').value=new Date(Date.parse(centralToday)-29*86400000).toISOString().slice(0,10);
 +el('matrixRange').onsubmit=e=>{e.preventDefault();refreshMatrix();};
++el('metaSync').onclick=async()=>{
++  const button=el('metaSync'),message=el('metaSyncMessage');button.disabled=true;message.textContent='Requesting Meta sync…';
++  try{
++    const result=await api('/api/agent/matrix',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:'meta_sync'})});
++    message.textContent=result.queued?'Sync requested. Refresh this report shortly to see the result.':'A sync is already running or was requested within the last five minutes.';
++    await refreshMatrix();setTimeout(()=>{if(el('ownerMatrix').open)refreshMatrix();},5000);
++  }catch(e){message.textContent=e.message;}finally{button.disabled=false;}
++};
 +el('ownerMatrix').ontoggle=()=>{if(el('ownerMatrix').open)refreshMatrix();};
 +let assessmentLead,assessmentSeq=0;
 +async function loadAssessment(id){
@@ -973,3 +1094,424 @@ index fdc8ae0..206e5cc 100644
        if (path === '/api/agent/leads' && method === 'GET') {
          return await listLeads(url, env, ctx, await agentFor(env, actor));
        }
+diff --git a/supabase/functions/meta-ad-spend/README.md b/supabase/functions/meta-ad-spend/README.md
+new file mode 100644
+index 0000000..ae29c70
+--- /dev/null
++++ b/supabase/functions/meta-ad-spend/README.md
+@@ -0,0 +1,17 @@
++# Meta reporting for QuoteAuthority
++
++Read-only access to Quote Authority LLC ad account 1754179285682137. Personal ad accounts are excluded. The only Meta permission is `ads_read`; the system user has View performance access. No advertising mutations are implemented.
++
++The Supabase Edge secret `META_ADS_READ_TOKEN` contains the 60-day system-user token. Never put it in the site environment, browser bundle, database, source, logs, job body, or API response. Renew by January 30, 2027, replace the Edge secret, then update `quoteauthority.meta_connection.renew_by` after checking the new token lifetime. This implementation does not automatically renew tokens.
++
++Apply the dated migrations in order. Deploy `index.ts` and `core.mjs` as `meta-ad-spend` with gateway JWT verification disabled: the function authenticates an expiring, single-use job nonce through a service-only RPC. The cron job invokes `qa_meta_enqueue()` daily at 13:15 UTC. Owner-only signed reporting requests can also queue a sync, at most once every five minutes. Nonces expire after five minutes and cannot be replayed. They authorize only the fixed account/date-range import; no Meta or service credential enters pg_net's queue.
++
++The last 35 completed Central calendar dates are queried as daily campaign reports in the Meta account timezone. Imported spend uses Meta's date boundaries; website/lead cohorts remain Central. The UI explicitly displays both clocks. Same-date CPL can differ from an exact timestamp-aligned calculation near midnight. Today is excluded, and a range that would include an incomplete Meta account date fails closed. Currency must be USD.
++
++All pages must validate before one database transaction replaces that account's imported range. Stable account/date/campaign IDs prevent duplicate charges and allow corrected totals. Successful empty reports record measured zero coverage. Failed/partial reports keep prior data and expose an error and last-success timestamp. Future daily runs retry automatically; owner may retry after the five-minute cooldown. Reports above 20,000 rows fail rather than silently truncate and would require a larger asynchronous reporting pipeline.
++
++On imported dates, manual Meta/Facebook/Instagram rows are preserved but excluded from calculations. Other channels remain manual. This is a single-Meta-account connection; adding additional ad accounts requires account-scoped manual records and coverage before enabling imports for them.
++
++Campaign CPL matches paid leads by stable campaign ID, falling back only to an unambiguous campaign name. Recommended ad link tags: `utm_source=facebook` or `instagram`, `utm_medium=paid_social`, `utm_campaign={{campaign.id}}`. Raw Meta clicks are all ad clicks. Website confirmations and policy outcomes still come from QuoteAuthority, not Meta attribution estimates. Lead revenue and direct costs still require actual recorded amounts; Sold does not imply lead revenue.
++
++Validation: `npm run build && npm test`; run `scripts/meta-database-test.sql` as a transaction that rolls back all fixtures. It verifies one-use authorization, restricted RPC grants, manual/import overlap, repeated imports, atomic rollback, and successful empty-report coverage. Monitor `public.qa_meta_status(start_day,end_day)` and `cron.job_run_details` for operational failures. New tables deny public and authenticated role access with RLS; only the existing signed owner gateway can expose reporting data.
+diff --git a/supabase/functions/meta-ad-spend/core.mjs b/supabase/functions/meta-ad-spend/core.mjs
+new file mode 100644
+index 0000000..5e08a1e
+--- /dev/null
++++ b/supabase/functions/meta-ad-spend/core.mjs
+@@ -0,0 +1,65 @@
++export const ACCOUNT = '1754179285682137';
++export const VERSION = 'v27.0';
++export class ImportError extends Error {
++  constructor(code) { super(code); this.code = code; }
++}
++const fail = code => { throw new ImportError(code); };
++const day = s => typeof s === 'string' && /^\d{4}-\d\d-\d\d$/.test(s) && Number.isFinite(Date.parse(s)) && new Date(s).toISOString().startsWith(s);
++function integer(value) {
++  if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(Number(value)) || Number(value) > 2147483647) fail('invalid_metrics');
++  return Number(value);
++}
++export function normalizeRows(rows, start, end) {
++  const keys = new Set();
++  return rows.map(r => {
++    if (r.account_id !== ACCOUNT || r.account_currency !== 'USD') fail('account_mismatch');
++    if (!day(r.date_start) || r.date_start !== r.date_stop || r.date_start < start || r.date_start > end) fail('invalid_dates');
++    if (!/^\d{1,30}$/.test(r.campaign_id) || typeof r.campaign_name !== 'string' || !r.campaign_name.trim() || r.campaign_name.length > 1000) fail('invalid_campaign');
++    if (!/^\d+(\.\d{1,2})?$/.test(String(r.spend)) || Number(r.spend) >= 1e9) fail('invalid_metrics');
++    const key = r.date_start + ':' + r.campaign_id;
++    if (keys.has(key)) fail('duplicate_rows');
++    keys.add(key);
++    return {day:r.date_start,campaign_id:r.campaign_id,campaign_name:r.campaign_name,spend:Number(r.spend),impressions:integer(r.impressions),clicks:integer(r.clicks)};
++  });
++}
++export async function importInsights(token, start, end, fetcher=fetch) {
++  if (!token) fail('token_missing');
++  if (!day(start) || !day(end) || end < start || Date.parse(end)-Date.parse(start)>34*86400000) fail('invalid_dates');
++  const base = `https://graph.facebook.com/${VERSION}/act_${ACCOUNT}`;
++  async function get(url) {
++    let res;
++    try { res = await fetcher(url, {headers:{Authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(15000)}); }
++    catch { fail('network_error'); }
++    let data;
++    try { data = await res.json(); } catch { fail('invalid_response'); }
++    if (!res.ok || data.error) {
++      const code = Number(data.error?.code);
++      fail(code===190?'token_expired':code===10||code===200?'permission_denied':res.status===429||[4,17,32,613].includes(code)?'rate_limited':'meta_api_error');
++    }
++    return data;
++  }
++  const account = await get(base+'?fields=account_id,name,currency,timezone_name');
++  if (account.account_id !== ACCOUNT || account.currency !== 'USD') fail('account_mismatch');
++  let accountToday;
++  try { accountToday = new Intl.DateTimeFormat('en-CA',{timeZone:account.timezone_name,year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()); }
++  catch { fail('invalid_timezone'); }
++  if (typeof account.timezone_name!=='string' || !account.timezone_name || end>=accountToday) fail('invalid_dates');
++  const params = new URLSearchParams({fields:'account_id,account_currency,campaign_id,campaign_name,date_start,date_stop,spend,impressions,clicks',level:'campaign',time_increment:'1',time_range:JSON.stringify({since:start,until:end}),limit:'500'});
++  let url = base+'/insights?'+params, rows = [];
++  const cursors = new Set();
++  for (let page=0;page<40;page++) {
++    const data = await get(url);
++    if (!Array.isArray(data.data)) fail('invalid_response');
++    rows.push(...data.data);
++    if (rows.length>20000) fail('report_too_large');
++    if (!data.paging?.next) return {account:{id:ACCOUNT,name:String(account.name||'Quote Authority LLC').slice(0,200),currency:account.currency,timezone:account.timezone_name},rows:normalizeRows(rows,start,end)};
++    // Never follow a token-bearing URL from a response. Rebuild only this account's
++    // Insights URL using the opaque cursor, preserving the original report scope.
++    const after = data.paging.cursors?.after;
++    if (typeof after!=='string' || !after || after.length>4096 || cursors.has(after)) fail('invalid_pagination');
++    const next = new URL(data.paging.next);
++    if (next.origin!=='https://graph.facebook.com' || next.pathname!==`/${VERSION}/act_${ACCOUNT}/insights`) fail('invalid_pagination');
++    cursors.add(after);params.set('after',after);url=base+'/insights?'+params;
++  }
++  fail('report_too_large');
++}
+diff --git a/supabase/functions/meta-ad-spend/index.ts b/supabase/functions/meta-ad-spend/index.ts
+new file mode 100644
+index 0000000..40b00cd
+--- /dev/null
++++ b/supabase/functions/meta-ad-spend/index.ts
+@@ -0,0 +1,31 @@
++import {importInsights,ImportError} from './core.mjs';
++// A short-lived, one-use job nonce is issued by the private Postgres scheduler.
++// No Meta credential or Supabase service key is put into the HTTP job queue.
++Deno.serve(async req => {
++  const response=(status:number,data:unknown)=>Response.json(data,{status,headers:{'Cache-Control':'no-store'}});
++  if(req.method!=='POST')return response(405,{error:'POST required'});
++  const reader=req.body?.getReader();if(!reader)return response(400,{error:'Invalid job'});
++  const parts:Uint8Array[]=[];let size=0;
++  while(true){const {value,done}=await reader.read();if(done)break;size+=value.length;if(size>1024){await reader.cancel();return response(413,{error:'Invalid job'});}parts.push(value);}
++  let input;
++  try{input=JSON.parse(await new Blob(parts).text());}catch{return response(400,{error:'Invalid job'});}
++  if(!/^[0-9a-f-]{36}$/.test(input.run_id||'')||!/^[0-9a-f]{64}$/.test(input.nonce||''))return response(401,{error:'Unauthorized'});
++  const service=Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
++  async function rpc(name:string,args:unknown){
++    const res=await fetch(Deno.env.get('SUPABASE_URL')+'/rest/v1/rpc/'+name,{method:'POST',headers:{apikey:service,Authorization:'Bearer '+service,'Content-Type':'application/json'},body:JSON.stringify(args),signal:AbortSignal.timeout(20000)});
++    if(!res.ok)throw new Error('database_error');
++    return res.status===204?null:await res.json();
++  }
++  let job;
++  try{job=await rpc('qa_meta_claim',{job_id:input.run_id,job_nonce:input.nonce});}catch{return response(503,{error:'Database unavailable'});}
++  if(!job)return response(401,{error:'Unauthorized or expired job'});
++  try{
++    const report=await importInsights(Deno.env.get('META_ADS_READ_TOKEN'),job.start_day,job.end_day);
++    await rpc('qa_meta_finish',{job_id:input.run_id,report_rows:report.rows,account:report.account,error_code:null});
++    return response(200,{synced:true,rows:report.rows.length});
++  }catch(e){
++    const code=e instanceof ImportError?e.code:'database_error';
++    try{await rpc('qa_meta_finish',{job_id:input.run_id,report_rows:[],account:null,error_code:code});}catch{/* The next job marks an interrupted run; never log credentials or API bodies. */}
++    return response(502,{synced:false,error:code});
++  }
++});
+diff --git a/supabase/functions/owner-matrix/index.ts b/supabase/functions/owner-matrix/index.ts
+new file mode 100644
+index 0000000..cced3d5
+--- /dev/null
++++ b/supabase/functions/owner-matrix/index.ts
+@@ -0,0 +1,25 @@
++// Only authenticated owner-report requests from the Sites worker can invoke RPCs.
++const publicKey = {"key_ops":["verify"],"ext":true,"kty":"EC","x":"bFABC1I8LubR4CWDy4yi4HI-Mp-p01L-QHH-_OtsYLc","y":"gtR_MbEwvecbHG4k4qo2iOM18PWEzXiII4O0Dz_WLaY","crv":"P-256"};
++const routes = new Set(['qa_matrix_inputs','qa_matrix_values','qa_matrix_set_value','qa_matrix_set_spend','qa_matrix_set_overhead','qa_meta_enqueue']);
++Deno.serve(async req => {
++  if(req.method !== 'POST') return new Response(null,{status:405});
++  const timestamp = req.headers.get('x-qa-time') || '';
++  if(!/^\d{13}$/.test(timestamp) || Math.abs(Date.now()-Number(timestamp))>60000) return new Response(null,{status:401});
++  const reader=req.body?.getReader();
++  if(!reader) return new Response(null,{status:400});
++  let bytes=0; const chunks=[];
++  while(true){const {value,done}=await reader.read();if(done)break;bytes+=value.length;
++    if(bytes>24000){await reader.cancel();return new Response(null,{status:413});}chunks.push(value);}
++  const body=await new Blob(chunks).text();
++  try {
++    const key=await crypto.subtle.importKey('jwk',publicKey,{name:'ECDSA',namedCurve:'P-256'},false,['verify']);
++    const sig=Uint8Array.from(atob(req.headers.get('x-qa-signature')||''),c=>c.charCodeAt(0));
++    if(!await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},key,sig,new TextEncoder().encode(timestamp+'\n'+body)))return new Response(null,{status:401});
++  } catch{return new Response(null,{status:401});}
++  const {rpc,args}=JSON.parse(body);
++  if(!routes.has(rpc))return new Response(null,{status:400});
++  const token=Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
++  const res=await fetch(Deno.env.get('SUPABASE_URL')+'/rest/v1/rpc/'+rpc,{method:'POST',
++    headers:{apikey:token,authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(args)});
++  return new Response(res.ok?await res.text():null,{status:res.status,headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
++});
+diff --git a/supabase/migrations/20261203002000_meta_spend.sql b/supabase/migrations/20261203002000_meta_spend.sql
+new file mode 100644
+index 0000000..95d90c4
+--- /dev/null
++++ b/supabase/migrations/20261203002000_meta_spend.sql
+@@ -0,0 +1,161 @@
++-- Read-only Meta reporting, isolated from lead intake and notification delivery.
++alter table quoteauthority.ad_spend add column if not exists import_source text not null default 'manual';
++alter table quoteauthority.ad_spend add column if not exists import_account_id text;
++create unique index if not exists qa_meta_spend_day_campaign on quoteauthority.ad_spend(import_account_id,spend_date,campaign_id) where import_source='meta';
++
++create table quoteauthority.meta_import_runs (
++ id uuid primary key default gen_random_uuid(), nonce_hash text not null,
++ created_at timestamptz not null default now(), started_at timestamptz, finished_at timestamptz,
++ status text not null check(status in ('queued','running','success','error')),
++ start_day date not null, end_day date not null, error_code text, row_count integer,
++ check(end_day>=start_day and end_day-start_day<=34)
++);
++create index qa_meta_runs_recent on quoteauthority.meta_import_runs(created_at desc);
++create table quoteauthority.meta_import_days (
++ spend_date date primary key, imported_at timestamptz not null default now()
++);
++create table quoteauthority.meta_connection (
++ account_id text primary key check(account_id='1754179285682137'), account_name text,
++ currency text, timezone text, last_success timestamptz,
++ renew_by date not null default '2027-01-30'
++);
++insert into quoteauthority.meta_connection(account_id) values('1754179285682137');
++alter table quoteauthority.meta_import_runs enable row level security;
++alter table quoteauthority.meta_import_days enable row level security;
++alter table quoteauthority.meta_connection enable row level security;
++revoke all on quoteauthority.meta_import_runs,quoteauthority.meta_import_days,quoteauthority.meta_connection from public,anon,authenticated;
++
++create function public.qa_meta_enqueue() returns jsonb
++language plpgsql security definer set search_path='' as $$
++declare secret text; job uuid; request_id bigint; today date := (now() at time zone 'America/Chicago')::date;
++begin
++ perform pg_advisory_xact_lock(741793,1);
++ if exists(select 1 from quoteauthority.meta_import_runs where created_at>now()-interval '5 minutes') then return jsonb_build_object('queued',false); end if;
++ update quoteauthority.meta_import_runs set status='error',error_code='interrupted',finished_at=now()
++ where status in ('queued','running') and created_at<=now()-interval '10 minutes';
++ if exists(select 1 from quoteauthority.meta_import_runs where status in ('queued','running')) then return jsonb_build_object('queued',false); end if;
++ delete from quoteauthority.meta_import_runs where created_at<now()-interval '90 days';
++ secret:=encode(extensions.gen_random_bytes(32),'hex');
++ insert into quoteauthority.meta_import_runs(nonce_hash,status,start_day,end_day)
++ values(encode(extensions.digest(secret,'sha256'),'hex'),'queued',today-35,today-1) returning id into job;
++ select net.http_post(
++   url:='https://xbvtbukcmysvfkwprjha.supabase.co/functions/v1/meta-ad-spend',
++   headers:='{"Content-Type":"application/json"}'::jsonb,
++   body:=jsonb_build_object('run_id',job,'nonce',secret),timeout_milliseconds:=120000
++ ) into request_id;
++ return jsonb_build_object('queued',true,'request_id',request_id);
++end $$;
++revoke all on function public.qa_meta_enqueue() from public,anon,authenticated;
++grant execute on function public.qa_meta_enqueue() to service_role;
++
++create function public.qa_meta_claim(job_id uuid,job_nonce text) returns jsonb
++language sql security definer set search_path='' as $$
++ with claimed as (
++ update quoteauthority.meta_import_runs set status='running',started_at=now()
++ where id=job_id and status='queued' and created_at>now()-interval '5 minutes'
++ and nonce_hash=encode(extensions.digest(job_nonce,'sha256'),'hex')
++ returning start_day,end_day
++ ) select to_jsonb(claimed) from claimed;
++$$;
++revoke all on function public.qa_meta_claim(uuid,text) from public,anon,authenticated;
++grant execute on function public.qa_meta_claim(uuid,text) to service_role;
++
++create function public.qa_meta_finish(job_id uuid,report_rows jsonb,account jsonb,error_code text) returns void
++language plpgsql security definer set search_path='' as $$
++declare job quoteauthority.meta_import_runs; r jsonb;
++begin
++ select * into job from quoteauthority.meta_import_runs where id=job_id for update;
++ if job.id is null or job.status<>'running' or job.created_at<now()-interval '10 minutes' then raise exception 'Inactive import'; end if;
++ if error_code is not null then
++   update quoteauthority.meta_import_runs set status='error',finished_at=now(),error_code=case when qa_meta_finish.error_code ~ '^[a-z_]{1,40}$' then qa_meta_finish.error_code else 'import_error' end where id=job_id;
++   return;
++ end if;
++ if account->>'id' is distinct from '1754179285682137' or account->>'currency' is distinct from 'USD' or account->>'timezone' is distinct from 'America/Chicago' then raise exception 'Account mismatch'; end if;
++ if report_rows is null or jsonb_typeof(report_rows)<>'array' or jsonb_array_length(report_rows)>20000 then raise exception 'Invalid report'; end if;
++ for r in select value from jsonb_array_elements(report_rows) loop
++   if r->>'day' is null or (r->>'day')::date not between job.start_day and job.end_day
++      or r->>'campaign_id' is null or r->>'campaign_id' !~ '^[0-9]{1,30}$'
++      or length(r->>'campaign_name') not between 1 and 1000 or r->>'campaign_name' is null
++      or r->>'spend' is null or r->>'spend' !~ '^[0-9]+(\.[0-9]{1,2})?$' or (r->>'spend')::numeric>=1e9
++      or r->>'impressions' is null or r->>'impressions' !~ '^[0-9]+$' or (r->>'impressions')::numeric>2147483647
++      or r->>'clicks' is null or r->>'clicks' !~ '^[0-9]+$' or (r->>'clicks')::numeric>2147483647 then raise exception 'Invalid report row'; end if;
++ end loop;
++ -- Replace only this imported account/range, atomically after every page passes.
++ delete from quoteauthority.ad_spend where import_source='meta' and import_account_id='1754179285682137' and spend_date between job.start_day and job.end_day;
++ insert into quoteauthority.ad_spend(id,spend_date,platform,campaign_id,campaign_name,spend,impressions,clicks,import_source,import_account_id)
++ select md5('qa-meta-v1:1754179285682137:'||(r->>'day')||':'||(r->>'campaign_id'))::uuid,
++ (r->>'day')::date,'Meta',r->>'campaign_id',r->>'campaign_name',(r->>'spend')::numeric,(r->>'impressions')::integer,(r->>'clicks')::integer,'meta','1754179285682137'
++ from jsonb_array_elements(report_rows) r;
++ insert into quoteauthority.meta_import_days(spend_date)
++ select generate_series(job.start_day::timestamp,job.end_day::timestamp,interval '1 day')::date
++ on conflict(spend_date) do update set imported_at=now();
++ update quoteauthority.meta_connection set account_name=left(account->>'name',200),currency=account->>'currency',timezone=account->>'timezone',last_success=now() where account_id='1754179285682137';
++ update quoteauthority.meta_import_runs set status='success',finished_at=now(),row_count=jsonb_array_length(report_rows),error_code=null where id=job_id;
++end $$;
++revoke all on function public.qa_meta_finish(uuid,jsonb,jsonb,text) from public,anon,authenticated;
++grant execute on function public.qa_meta_finish(uuid,jsonb,jsonb,text) to service_role;
++
++-- Preserve manual entries, but prefer the complete imported account snapshot on
++-- covered dates. A zero is recorded only after a successful complete API read.
++create view quoteauthority.effective_ad_spend with (security_invoker=true) as
++ select a.* from quoteauthority.ad_spend a
++ where a.import_source='meta' or not (
++   lower(trim(a.platform)) in ('meta','facebook','instagram','meta ads','facebook ads','instagram ads','meta (unspecified)')
++   and exists(select 1 from quoteauthority.meta_import_days d where d.spend_date=a.spend_date)
++ );
++revoke all on quoteauthority.effective_ad_spend from public,anon,authenticated;
++
++create function public.qa_meta_status(start_day date,end_day date) returns jsonb
++language sql stable security definer set search_path='' as $$
++ select to_jsonb(c)||jsonb_build_object(
++ 'run',(select jsonb_build_object('status',status,'created_at',created_at,'finished_at',finished_at,'error_code',error_code,'row_count',row_count) from quoteauthority.meta_import_runs order by created_at desc limit 1),
++ 'covered_days',(select count(*) from quoteauthority.meta_import_days where spend_date>=start_day and spend_date<end_day),
++ 'covered_through',(select max(spend_date) from quoteauthority.meta_import_days),
++ 'manual_rows_superseded',(select count(*) from quoteauthority.ad_spend a where a.import_source<>'meta' and a.spend_date>=start_day and a.spend_date<end_day and lower(trim(a.platform)) in ('meta','facebook','instagram','meta ads','facebook ads','instagram ads','meta (unspecified)') and exists(select 1 from quoteauthority.meta_import_days d where d.spend_date=a.spend_date))
++ ) from quoteauthority.meta_connection c;
++$$;
++revoke all on function public.qa_meta_status(date,date) from public,anon,authenticated;
++grant execute on function public.qa_meta_status(date,date) to service_role;
++
++create or replace function public.qa_matrix_inputs(start_day date, end_day date)
++returns jsonb language sql stable security definer set search_path = '' as $$
++with bounds as (
++ select start_day::timestamp at time zone 'America/Chicago' as a,
++ end_day::timestamp at time zone 'America/Chicago' as b
++), spend as (
++ select platform,campaign_id,(array_agg(campaign_name order by spend_date desc))[1] campaign_name,sum(spend) spend,case when count(clicks)=count(*) then sum(clicks) end clicks,case when count(impressions)=count(*) then sum(impressions) end impressions
++ from quoteauthority.effective_ad_spend where spend_date >= start_day and spend_date < end_day group by platform,campaign_id,case when campaign_id is null then campaign_name end
++) , measured_spend as (
++ select * from spend
++ union all
++ select 'Meta',null::text,'No campaign spend',0::numeric,0::bigint,0::bigint
++ where not exists(select 1 from spend where lower(platform)='meta')
++ and exists(select 1 from quoteauthority.meta_import_days where spend_date>=start_day and spend_date<end_day)
++), visits as (
++ select visit_id,source,device,min(received_at) filter(where event_name='page_view') viewed,
++ min(received_at) filter(where event_name='form_start') started,
++ min(received_at) filter(where step=1) s1,min(received_at) filter(where step=2) s2,
++ min(received_at) filter(where event_name='submit_attempt') attempted,
++ min(received_at) filter(where event_name='lead') finished,
++ bool_or(event_name='submit_error') failed
++ from quoteauthority.website_events,bounds where received_at<b
++ and visit_id in (select visit_id from quoteauthority.website_events where event_name='page_view' and received_at>=a and received_at<b)
++ group by 1,2,3
++), funnel as (
++ select source,device,count(*) views,count(started) starts,count(s1) filter(where started is not null) coverage,
++ count(s2) filter(where started is not null and s1 is not null) insurance,
++ count(attempted) filter(where started is not null and s1 is not null and s2 is not null) attempts,
++ count(finished) filter(where started is not null and s1 is not null and s2 is not null and attempted is not null) confirmations,
++ count(*) filter(where failed) errors
++ from visits where viewed is not null group by 1,2
++)
++select jsonb_build_object('fromMs',extract(epoch from a)*1000,'toMs',extract(epoch from b)*1000,
++ 'meta',public.qa_meta_status(start_day,end_day),
++ 'overhead',(select sum(amount) from quoteauthority.portal_operating_costs where expense_day>=start_day and expense_day<end_day),
++ 'spend',coalesce((select jsonb_agg(to_jsonb(s.*)) from measured_spend as s),'[]'::jsonb),
++ 'funnel',coalesce((select jsonb_agg(to_jsonb(funnel)) from funnel),'[]'::jsonb))
++from bounds where end_day>start_day and end_day-start_day<=366;
++$$;
++revoke all on function public.qa_matrix_inputs(date,date) from public,anon,authenticated;
++grant execute on function public.qa_matrix_inputs(date,date) to service_role;
++
+diff --git a/supabase/migrations/20261203002500_meta_account_timezone.sql b/supabase/migrations/20261203002500_meta_account_timezone.sql
+new file mode 100644
+index 0000000..dd4b50f
+--- /dev/null
++++ b/supabase/migrations/20261203002500_meta_account_timezone.sql
+@@ -0,0 +1,36 @@
++-- Preserve the existing Meta account timezone and label it in reports.
++create or replace function public.qa_meta_finish(job_id uuid,report_rows jsonb,account jsonb,error_code text) returns void
++language plpgsql security definer set search_path='' as $$
++declare job quoteauthority.meta_import_runs; r jsonb;
++begin
++ select * into job from quoteauthority.meta_import_runs where id=job_id for update;
++ if job.id is null or job.status<>'running' or job.created_at<now()-interval '10 minutes' then raise exception 'Inactive import'; end if;
++ if error_code is not null then
++   update quoteauthority.meta_import_runs set status='error',finished_at=now(),error_code=case when qa_meta_finish.error_code ~ '^[a-z_]{1,40}$' then qa_meta_finish.error_code else 'import_error' end where id=job_id;
++   return;
++ end if;
++ if account->>'id' is distinct from '1754179285682137' or account->>'currency' is distinct from 'USD' or not exists(select 1 from pg_catalog.pg_timezone_names where name=account->>'timezone') then raise exception 'Account mismatch'; end if;
++ if report_rows is null or jsonb_typeof(report_rows)<>'array' or jsonb_array_length(report_rows)>20000 then raise exception 'Invalid report'; end if;
++ for r in select value from jsonb_array_elements(report_rows) loop
++   if r->>'day' is null or (r->>'day')::date not between job.start_day and job.end_day
++      or r->>'campaign_id' is null or r->>'campaign_id' !~ '^[0-9]{1,30}$'
++      or length(r->>'campaign_name') not between 1 and 1000 or r->>'campaign_name' is null
++      or r->>'spend' is null or r->>'spend' !~ '^[0-9]+(\.[0-9]{1,2})?$' or (r->>'spend')::numeric>=1e9
++      or r->>'impressions' is null or r->>'impressions' !~ '^[0-9]+$' or (r->>'impressions')::numeric>2147483647
++      or r->>'clicks' is null or r->>'clicks' !~ '^[0-9]+$' or (r->>'clicks')::numeric>2147483647 then raise exception 'Invalid report row'; end if;
++ end loop;
++ -- Replace only this imported account/range, atomically after every page passes.
++ delete from quoteauthority.ad_spend where import_source='meta' and import_account_id='1754179285682137' and spend_date between job.start_day and job.end_day;
++ insert into quoteauthority.ad_spend(id,spend_date,platform,campaign_id,campaign_name,spend,impressions,clicks,import_source,import_account_id)
++ select md5('qa-meta-v1:1754179285682137:'||(r->>'day')||':'||(r->>'campaign_id'))::uuid,
++ (r->>'day')::date,'Meta',r->>'campaign_id',r->>'campaign_name',(r->>'spend')::numeric,(r->>'impressions')::integer,(r->>'clicks')::integer,'meta','1754179285682137'
++ from jsonb_array_elements(report_rows) r;
++ insert into quoteauthority.meta_import_days(spend_date)
++ select generate_series(job.start_day::timestamp,job.end_day::timestamp,interval '1 day')::date
++ on conflict(spend_date) do update set imported_at=now();
++ update quoteauthority.meta_connection set account_name=left(account->>'name',200),currency=account->>'currency',timezone=account->>'timezone',last_success=now() where account_id='1754179285682137';
++ update quoteauthority.meta_import_runs set status='success',finished_at=now(),row_count=jsonb_array_length(report_rows),error_code=null where id=job_id;
++end $$;
++revoke all on function public.qa_meta_finish(uuid,jsonb,jsonb,text) from public,anon,authenticated;
++grant execute on function public.qa_meta_finish(uuid,jsonb,jsonb,text) to service_role;
++
+diff --git a/supabase/migrations/20261203002600_meta_import_atomic_rows.sql b/supabase/migrations/20261203002600_meta_import_atomic_rows.sql
+new file mode 100644
+index 0000000..919d957
+--- /dev/null
++++ b/supabase/migrations/20261203002600_meta_import_atomic_rows.sql
+@@ -0,0 +1,36 @@
++-- Preserve the existing Meta account timezone and label it in reports.
++create or replace function public.qa_meta_finish(job_id uuid,report_rows jsonb,account jsonb,error_code text) returns void
++language plpgsql security definer set search_path='' as $$
++declare job quoteauthority.meta_import_runs; r jsonb;
++begin
++ select * into job from quoteauthority.meta_import_runs where id=job_id for update;
++ if job.id is null or job.status<>'running' or job.created_at<now()-interval '10 minutes' then raise exception 'Inactive import'; end if;
++ if error_code is not null then
++   update quoteauthority.meta_import_runs set status='error',finished_at=now(),error_code=case when qa_meta_finish.error_code ~ '^[a-z_]{1,40}$' then qa_meta_finish.error_code else 'import_error' end where id=job_id;
++   return;
++ end if;
++ if account->>'id' is distinct from '1754179285682137' or account->>'currency' is distinct from 'USD' or not exists(select 1 from pg_catalog.pg_timezone_names where name=account->>'timezone') then raise exception 'Account mismatch'; end if;
++ if report_rows is null or jsonb_typeof(report_rows)<>'array' or jsonb_array_length(report_rows)>20000 then raise exception 'Invalid report'; end if;
++ for r in select value from jsonb_array_elements(report_rows) loop
++   if r->>'day' is null or (r->>'day')::date not between job.start_day and job.end_day
++      or r->>'campaign_id' is null or r->>'campaign_id' !~ '^[0-9]{1,30}$'
++      or length(r->>'campaign_name') not between 1 and 1000 or r->>'campaign_name' is null
++      or r->>'spend' is null or r->>'spend' !~ '^[0-9]+(\.[0-9]{1,2})?$' or (r->>'spend')::numeric>=1e9
++      or r->>'impressions' is null or r->>'impressions' !~ '^[0-9]+$' or (r->>'impressions')::numeric>2147483647
++      or r->>'clicks' is null or r->>'clicks' !~ '^[0-9]+$' or (r->>'clicks')::numeric>2147483647 then raise exception 'Invalid report row'; end if;
++ end loop;
++ -- Replace only this imported account/range, atomically after every page passes.
++ delete from quoteauthority.ad_spend where import_source='meta' and import_account_id='1754179285682137' and spend_date between job.start_day and job.end_day;
++ insert into quoteauthority.ad_spend(id,spend_date,platform,campaign_id,campaign_name,spend,impressions,clicks,import_source,import_account_id)
++ select md5('qa-meta-v1:1754179285682137:'||(item->>'day')||':'||(item->>'campaign_id'))::uuid,
++ (item->>'day')::date,'Meta',item->>'campaign_id',item->>'campaign_name',(item->>'spend')::numeric,(item->>'impressions')::integer,(item->>'clicks')::integer,'meta','1754179285682137'
++ from jsonb_array_elements(report_rows) item;
++ insert into quoteauthority.meta_import_days(spend_date)
++ select generate_series(job.start_day::timestamp,job.end_day::timestamp,interval '1 day')::date
++ on conflict(spend_date) do update set imported_at=now();
++ update quoteauthority.meta_connection set account_name=left(account->>'name',200),currency=account->>'currency',timezone=account->>'timezone',last_success=now() where account_id='1754179285682137';
++ update quoteauthority.meta_import_runs set status='success',finished_at=now(),row_count=jsonb_array_length(report_rows),error_code=null where id=job_id;
++end $$;
++revoke all on function public.qa_meta_finish(uuid,jsonb,jsonb,text) from public,anon,authenticated;
++grant execute on function public.qa_meta_finish(uuid,jsonb,jsonb,text) to service_role;
++
+diff --git a/supabase/migrations/20261203003000_meta_schedule.sql b/supabase/migrations/20261203003000_meta_schedule.sql
+new file mode 100644
+index 0000000..0a19e37
+--- /dev/null
++++ b/supabase/migrations/20261203003000_meta_schedule.sql
+@@ -0,0 +1,2 @@
++-- Once daily at 13:15 UTC; always read completed days, never today's partial total.
++select cron.schedule('quoteauthority-meta-spend','15 13 * * *','select public.qa_meta_enqueue();');

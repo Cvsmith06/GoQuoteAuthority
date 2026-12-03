@@ -1,6 +1,6 @@
 // Only authenticated owner-report requests from the Sites worker can invoke RPCs.
 const publicKey = {"key_ops":["verify"],"ext":true,"kty":"EC","x":"bFABC1I8LubR4CWDy4yi4HI-Mp-p01L-QHH-_OtsYLc","y":"gtR_MbEwvecbHG4k4qo2iOM18PWEzXiII4O0Dz_WLaY","crv":"P-256"};
-const routes = new Set(['qa_matrix_inputs','qa_matrix_values','qa_matrix_set_value','qa_matrix_set_spend','qa_matrix_set_overhead']);
+const routes = new Set(['qa_matrix_inputs','qa_matrix_values','qa_matrix_set_value','qa_matrix_set_spend','qa_matrix_set_overhead','qa_meta_enqueue']);
 Deno.serve(async req => {
   if(req.method !== 'POST') return new Response(null,{status:405});
   const timestamp = req.headers.get('x-qa-time') || '';

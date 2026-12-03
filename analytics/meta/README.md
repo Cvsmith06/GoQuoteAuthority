@@ -1,0 +1,17 @@
+# Meta reporting for QuoteAuthority
+
+Read-only access to Quote Authority LLC ad account 1754179285682137. Personal ad accounts are excluded. The only Meta permission is `ads_read`; the system user has View performance access. No advertising mutations are implemented.
+
+The Supabase Edge secret `META_ADS_READ_TOKEN` contains the 60-day system-user token. Never put it in the site environment, browser bundle, database, source, logs, job body, or API response. Renew by January 30, 2027, replace the Edge secret, then update `quoteauthority.meta_connection.renew_by` after checking the new token lifetime. This implementation does not automatically renew tokens.
+
+Apply the dated migrations in order. Deploy `index.ts` and `core.mjs` as `meta-ad-spend` with gateway JWT verification disabled: the function authenticates an expiring, single-use job nonce through a service-only RPC. The cron job invokes `qa_meta_enqueue()` daily at 13:15 UTC. Owner-only signed reporting requests can also queue a sync, at most once every five minutes. Nonces expire after five minutes and cannot be replayed. They authorize only the fixed account/date-range import; no Meta or service credential enters pg_net's queue.
+
+The last 35 completed Central calendar dates are queried as daily campaign reports in the Meta account timezone. Imported spend uses Meta's date boundaries; website/lead cohorts remain Central. The UI explicitly displays both clocks. Same-date CPL can differ from an exact timestamp-aligned calculation near midnight. Today is excluded, and a range that would include an incomplete Meta account date fails closed. Currency must be USD.
+
+All pages must validate before one database transaction replaces that account's imported range. Stable account/date/campaign IDs prevent duplicate charges and allow corrected totals. Successful empty reports record measured zero coverage. Failed/partial reports keep prior data and expose an error and last-success timestamp. Future daily runs retry automatically; owner may retry after the five-minute cooldown. Reports above 20,000 rows fail rather than silently truncate and would require a larger asynchronous reporting pipeline.
+
+On imported dates, manual Meta/Facebook/Instagram rows are preserved but excluded from calculations. Other channels remain manual. This is a single-Meta-account connection; adding additional ad accounts requires account-scoped manual records and coverage before enabling imports for them.
+
+Campaign CPL matches paid leads by stable campaign ID, falling back only to an unambiguous campaign name. Recommended ad link tags: `utm_source=facebook` or `instagram`, `utm_medium=paid_social`, `utm_campaign={{campaign.id}}`. Raw Meta clicks are all ad clicks. Website confirmations and policy outcomes still come from QuoteAuthority, not Meta attribution estimates. Lead revenue and direct costs still require actual recorded amounts; Sold does not imply lead revenue.
+
+Validation: `npm run build && npm test`; run `scripts/meta-database-test.sql` as a transaction that rolls back all fixtures. It verifies one-use authorization, restricted RPC grants, manual/import overlap, repeated imports, atomic rollback, and successful empty-report coverage. Monitor `public.qa_meta_status(start_day,end_day)` and `cron.job_run_details` for operational failures. New tables deny public and authenticated role access with RLS; only the existing signed owner gateway can expose reporting data.
